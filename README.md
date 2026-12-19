@@ -17,6 +17,54 @@ revo serve --lan          # host models for your other computers
 
 ---
 
+## Benchmarks
+
+All measured with revo's own engine on one machine: a laptop with an
+i5-12450H (4 fast + 4 slow cores), 16 GB of LPDDR4X, an NVMe drive, no usable
+GPU, Windows 11. Speeds are the figure `revo run` prints at the end of a
+reply unless it says otherwise.
+
+**Generating, Qwen3.5-35B-A3B (UD-IQ2_M, 12.1 GB file, held to 8 GB of RAM,
+the rest read from the drive)**
+
+| State of the laptop | tok/s |
+|---|---|
+| Cool, on charge | **17.0** (208 tokens) |
+| Cool, on battery | 15.7 (166 tokens) |
+| Warm, on charge | 11.8 - 13.9 |
+| Limited to 90% after overheating (`hold_back_pct`) | 8.7 |
+| Throttled by the laptop itself (8 of 12 logical processors parked, 39% clock) | 2 - 5 |
+| The same file before the work in "Generating a token on a Qwen3.5 file" | 5 - 9 |
+
+The spread is the laptop, not the engine: the same build gave 17.0 and, an
+hour later while it charged a low battery, 2.
+
+**Where a token's time goes** (same model, cool, 8 threads, about 59 ms):
+attention 24 ms, experts 19, vocabulary head 6, waiting for the drive 4,
+choosing experts and looking ahead 5, shared expert 2. A token reads about
+1.6 GB of weights.
+
+**Other measurements**
+
+| What | Result |
+|---|---|
+| Reading a prompt, Qwen3.5-35B-A3B, 512 tokens, a layer at a time | 28.7 tok/s |
+| Opening Qwen3.5-35B-A3B | about 2 s |
+| Reading last session's experts back in at open | 5.8 GB in about 4 s |
+| Qwen3-30B-A3B (UD-IQ2_M, 10.8 GB, all in RAM), generating, an earlier build | 10.9 tok/s |
+| Qwen3-0.6B, generating | 47 tok/s |
+
+**Not measured.** Nothing has been run on Linux or macOS: those builds are
+compiled with a cross-compiler and the portable kernels pass the test suite
+on Windows, and that is all. No GPU, no other processor, and no model with
+all of its file in RAM on the current build. On a machine with enough RAM
+for the whole 12.1 GB file the drive reads and look-ahead go away, which on
+this processor would be about 19 tok/s; that is arithmetic from the
+breakdown above, not a measurement. `revo bench` gives the same kind of
+number on your machine.
+
+---
+
 ## The idea
 
 Most local-LLM tools make you choose the model, the quantisation, the context
