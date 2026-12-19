@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>revo</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root { --bg:#16181d; --panel:#1d2027; --line:#2c313c; --text:#d9dde6; --dim:#8a92a3;
+  --accent:#6ea8fe; --ok:#5fd08a; --warn:#e8b85a; --bad:#f0736f; --mono:Consolas,"Cascadia Mono",Menlo,monospace; }
+* { box-sizing:border-box; }
+html, body { height:100%; margin:0; background:var(--bg); color:var(--text);
+  font:13px/1.45 "Segoe UI",system-ui,sans-serif; }
+button { font:inherit; color:var(--text); background:#2a2f3a; border:1px solid var(--line);
+  border-radius:4px; padding:3px 10px; cursor:pointer; }
+button:hover { background:#343a48; } button:disabled { opacity:.45; cursor:default; }
+button.primary { background:#2f5fb3; border-color:#3a6fc9; } button.danger { color:var(--bad); }
+input, textarea, select { font:inherit; color:var(--text); background:#12141a; border:1px solid var(--line);
+  border-radius:4px; padding:4px 7px; outline:none; }
+input:focus, textarea:focus { border-color:var(--accent); }
+#app { display:grid; height:100%; grid-template-rows:34px 1fr 24px;
+  grid-template-columns:250px 1fr 420px; }
+#top { grid-column:1/4; display:flex; align-items:center; gap:10px; padding:0 10px;
+  background:var(--panel); border-bottom:1px solid var(--line); }
+#top b { font-size:14px; letter-spacing:.5px; } #top .sp { flex:1; }
+#model { color:var(--dim); } .pill { padding:1px 8px; border-radius:10px; font-size:11px; border:1px solid var(--line); }
+#side { background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; }
+#side .hd { padding:6px 10px; color:var(--dim); font-size:11px; text-transform:uppercase; letter-spacing:.6px;
+  display:flex; justify-content:space-between; align-items:center; }
+#tree { overflow:auto; flex:1; padding-bottom:8px; font-family:var(--mono); font-size:12px; }
+.node { padding:1px 8px; white-space:nowrap; cursor:pointer; overflow:hidden; text-overflow:ellipsis; }
+.node:hover { background:#262b36; } .node.sel { background:#2b3550; } .node.dir { color:#b9c6e4; }
+#mid { display:grid; grid-template-rows:30px 1fr 200px; min-width:0; min-height:0; }
+#tabs { display:flex; align-items:center; gap:8px; padding:0 8px; background:var(--panel);
+  border-bottom:1px solid var(--line); }
+#fname { font-family:var(--mono); color:var(--dim); flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#editor { width:100%; height:100%; resize:none; border:0; border-radius:0; background:var(--bg);
+  font:13px/1.5 var(--mono); padding:10px 12px; tab-size:4; white-space:pre; }
+#term { border-top:1px solid var(--line); display:flex; flex-direction:column; min-height:0; background:#111318; }
+#tout { flex:1; overflow:auto; margin:0; padding:6px 10px; font:12px/1.4 var(--mono); white-space:pre-wrap; color:#c3c9d6; }
+#tin { display:flex; border-top:1px solid var(--line); } #tin span { padding:4px 6px 4px 10px; color:var(--ok); font-family:var(--mono); }
+#tcmd { flex:1; border:0; border-radius:0; background:transparent; font-family:var(--mono); }
+#chat { border-left:1px solid var(--line); background:var(--panel); display:flex; flex-direction:column; min-height:0; }
+#msgs { flex:1; overflow:auto; padding:10px; }
+.msg { margin:0 0 12px; } .msg .who { font-size:11px; color:var(--dim); margin-bottom:2px; }
+.msg.user .body { background:#27304a; border-radius:6px; padding:6px 9px; white-space:pre-wrap; }
+.msg .body { white-space:pre-wrap; word-wrap:break-word; }
+.msg pre { background:#111318; border:1px solid var(--line); border-radius:5px; padding:8px; overflow:auto;
+  font:12px/1.45 var(--mono); white-space:pre; margin:6px 0; }
+.msg code { font-family:var(--mono); background:#111318; padding:0 3px; border-radius:3px; }
+.tool { font:12px var(--mono); color:var(--dim); border-left:2px solid var(--line); padding:2px 8px; margin:5px 0; white-space:pre-wrap; }
+.tool.ok { border-color:var(--ok); } .tool.bad { border-color:var(--bad); color:var(--bad); }
+.think { color:var(--dim); font-style:italic; font-size:12px; white-space:pre-wrap; max-height:110px; overflow:auto;
+  border-left:2px solid #3a4152; padding-left:8px; margin:4px 0; }
+.ask { border:1px solid var(--warn); border-radius:6px; padding:8px; margin:6px 0; }
+.ask pre { max-height:160px; } .ask .row { display:flex; gap:6px; margin-top:6px; }
+#compose { border-top:1px solid var(--line); padding:8px; display:flex; gap:6px; align-items:flex-end; }
+#inp { flex:1; min-height:38px; max-height:160px; resize:none; }
+#bar { grid-column:1/4; display:flex; gap:14px; align-items:center; padding:0 10px; font-size:11px; color:var(--dim);
+  background:var(--panel); border-top:1px solid var(--line); white-space:nowrap; overflow:hidden; }
+#hub { position:fixed; inset:34px 0 24px 0; background:var(--bg); display:none; overflow:auto; padding:16px 22px; z-index:5; }
+#hub details { margin:12px 0; } #hub summary { cursor:pointer; font-weight:600; padding:6px 0; } #hub .card button { margin-top:6px; }
+#hub.on { display:block; } #hub h2 { font-size:15px; margin:18px 0 8px; } #hub h2:first-child { margin-top:0; }
+table { border-collapse:collapse; width:100%; max-width:1050px; } th { text-align:left; color:var(--dim); font-weight:500; font-size:11px;
+  text-transform:uppercase; letter-spacing:.5px; } td, th { padding:5px 10px 5px 0; border-bottom:1px solid var(--line); vertical-align:middle; }
+.tier { padding:1px 8px; border-radius:10px; font-size:11px; white-space:nowrap; }
+.tier.low { background:#1f3b2c; color:#7fe0a5; } .tier.mid { background:#22375c; color:#8fbcff; }
+.tier.high { background:#4a3a1c; color:#f0c674; } .tier.work { background:#4a2530; color:#f59aa0; }
+.rec { color:var(--ok); font-weight:600; } .dim { color:var(--dim); } .bad { color:var(--bad); } .warn { color:var(--warn); }
+.bar { height:6px; background:#2a2f3a; border-radius:3px; overflow:hidden; width:220px; display:inline-block; vertical-align:middle; }
+.bar i { display:block; height:100%; background:var(--accent); }
+.models { display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:8px; max-width:1050px; }
+.card { border:1px solid var(--line); border-radius:6px; padding:8px 10px; cursor:pointer; background:var(--panel); }
+.card:hover { border-color:var(--accent); } .card.off { opacity:.55; } .card small { color:var(--dim); display:block; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="top">
+    <b>revo</b>
+    <span id="model">starting…</span>
+    <span class="sp"></span>
+    <label class="dim">tools
+      <select id="approval" title="What the AI may do without asking">
+        <option value="ask">ask before changing things</option>
+        <option value="auto">allow everything</option>
+        <option value="readonly">read only</option>
+        <option value="deny">no tools</option>
+      </select></label>
+    <button id="hubbtn">Model hub</button>
+  </div>
+
+  <div id="side">
+    <div class="hd"><span>Files</span><span><button id="openf" title="Open another folder">Open…</button> <button id="refresh" title="Reload the list">↻</button></span></div>
+    <div id="tree"></div>
+  </div>
+
+  <div id="mid">
+    <div id="tabs"><span id="fname">no file open</span><button id="askfile" disabled title="Put this file's name in the chat box">Ask about file</button><button id="save" disabled>Save</button></div>
+    <textarea id="editor" spellcheck="false" placeholder="Pick a file on the left, or ask revo on the right."></textarea>
+    <div id="term">
+      <pre id="tout">Terminal. Commands run in the project folder.
+</pre>
+      <div id="tin"><span>&gt;</span><input id="tcmd" placeholder="type a command, Enter to run" autocomplete="off"></div>
+    </div>
+  </div>
+
+  <div id="chat">
+    <div id="msgs"></div>
+    <div id="compose">
+      <textarea id="inp" placeholder="Ask revo to read, write or run something… (Enter to send, Shift+Enter for a new line)"></textarea>
+      <button id="send" class="primary">Send</button>
+    </div>
+  </div>
+
+  <div id="bar"><span id="st">…</span><span id="root"></span><span id="hwinfo"></span></div>
+</div>
+
+<div id="hub"></div>
+
+<script>
+const TOKEN = "__REVO_TOKEN__";
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+async function api(path, opts = {}) {
+  opts.headers = Object.assign({"X-Revo-Token": TOKEN}, opts.body ? {"Content-Type": "application/json"} : {}, opts.headers || {});
+  const r = await fetch(path, opts);
+  if (!r.ok) { let m = r.statusText; try { m = (await r.json()).error || m; } catch (e) {} throw new Error(m); }
+  return r;
+}
+const getJ = async p => (await api(p)).json();
+const postJ = async (p, b, method = "POST") => (await api(p, {method, body: JSON.stringify(b || {})})).json();
+
+/* ---------- state ---------- */
+let state = {}, busy = false, current = null, dirty = false;
+async function poll() {
+  try {
+    state = await getJ("/api/state");
+    const names = {starting: "starting…", loading: "loading " + state.detail + "…", ready: state.model,
+                   "no-model": "no model yet: open the Model hub", error: "could not load a model"};
+    $("model").textContent = names[state.status] || state.status;
+    $("model").title = state.detail || "";
+    $("st").textContent = state.status === "ready" ? (busy ? "answering…" : "ready") : state.status;
+    $("root").textContent = state.root;
+    $("hwinfo").textContent = state.ram_gb + " GB RAM · " + state.disk_free_gb + " GB disk free" +
+      (state.battery ? " · on battery: slower" : "");
+    if (document.activeElement !== $("approval")) $("approval").value = state.approval;
+    if (state.status === "no-model" && !hubSeen) { hubSeen = true; openHub(); }
+    if (state.status === "error" && !errShown) { errShown = true; note("Could not load a model.\n" + state.detail); }
+    if (state.status === "ready") errShown = false;
+  } catch (e) { $("st").textContent = "revo is not running: start it again with `revo app`"; }
+}
+let hubSeen = false, errShown = false;
+setInterval(poll, 2000); poll();
+$("approval").onchange = () => postJ("/api/settings", {approval: $("approval").value}).catch(e => note(e.message));
+
+/* ---------- files ---------- */
+async function loadDir(path, box, depth) {
+  const d = await getJ("/api/tree?path=" + encodeURIComponent(path));
+  box.innerHTML = "";
+  for (const it of d.items) {
+    const n = document.createElement("div");
+    n.className = "node" + (it.dir ? " dir" : "");
+    n.style.paddingLeft = (8 + depth * 12) + "px";
+    n.textContent = (it.dir ? "▸ " : "  ") + it.name;
+    box.appendChild(n);
+    if (it.dir) {
+      const kids = document.createElement("div"); kids.style.display = "none"; box.appendChild(kids);
+      n.onclick = async () => {
+        const open = kids.style.display === "none";
+        kids.style.display = open ? "" : "none";
+        n.textContent = (open ? "▾ " : "▸ ") + it.name;
+        if (open && !kids.childElementCount) await loadDir(it.path, kids, depth + 1).catch(e => note(e.message));
+      };
+    } else n.onclick = () => openFile(it.path, n);
+  }
+}
+const reloadTree = () => loadDir("", $("tree"), 0).catch(e => note(e.message));
+$("refresh").onclick = reloadTree; reloadTree();
+$("openf").onclick = async () => {
+  const p = prompt("Folder to open (full path):", state.root || "");
+  if (!p) return;
+  try { await postJ("/api/root", {path: p}); current = null; dirty = false; $("editor").value = "";
+        $("fname").textContent = "no file open"; $("save").disabled = $("askfile").disabled = true; reloadTree(); poll(); }
+  catch (e) { note(e.message); }
+};
+async function openFile(path, node) {
+  if (dirty && !confirm("Discard unsaved changes to " + current + "?")) return;
+  try {
+    const f = await getJ("/api/file?path=" + encodeURIComponent(path));
+    current = path; dirty = false; $("editor").value = f.text; $("fname").textContent = path;
+    $("save").disabled = true; $("askfile").disabled = false;
+    document.querySelectorAll(".node.sel").forEach(x => x.classList.remove("sel"));
+    if (node) node.classList.add("sel");
+  } catch (e) { note(e.message); }
+}
+$("editor").oninput = () => { if (current) { dirty = true; $("save").disabled = false; $("fname").textContent = current + " •"; } };
+async function save() {
+  if (!current || !dirty) return;
+  try { await postJ("/api/file", {path: current, text: $("editor").value}, "PUT"); dirty = false;
+        $("save").disabled = true; $("fname").textContent = current; }
+  catch (e) { note("Not saved: " + e.message); }
+}
+$("save").onclick = save;
+$("askfile").onclick = () => { $("inp").value = (current + ": ") + $("inp").value; $("inp").focus(); };
+document.addEventListener("keydown", e => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); save(); } });
+$("editor").addEventListener("keydown", e => {
+  if (e.key === "Tab") { e.preventDefault(); const t = e.target, s = t.selectionStart;
+    t.setRangeText("    ", s, t.selectionEnd, "end"); t.dispatchEvent(new Event("input")); }
+});
+
+/* ---------- terminal ---------- */
+const hist = []; let hi = 0;
+$("tcmd").addEventListener("keydown", async e => {
+  if (e.key === "ArrowUp" && hi > 0) { $("tcmd").value = hist[--hi]; return; }
+  if (e.key === "ArrowDown") { hi = Math.min(hist.length, hi + 1); $("tcmd").value = hist[hi] || ""; return; }
+  if (e.key !== "Enter") return;
+  const c = $("tcmd").value.trim(); if (!c) return;
+  hist.push(c); hi = hist.length; $("tcmd").value = ""; $("tcmd").disabled = true;
+  tprint("> " + c + "\n");
+  try { const r = await postJ("/api/run", {command: c}); tprint(r.output + (r.code ? "[exit " + r.code + "]\n" : "")); }
+  catch (err) { tprint(err.message + "\n"); }
+  $("tcmd").disabled = false; $("tcmd").focus(); reloadTree();
+});
+function tprint(s) { const o = $("tout"); o.textContent += s; o.scrollTop = o.scrollHeight; }
+
+/* ---------- chat ---------- */
+function render(text) {          // small markdown: fenced code, inline code, bold
+  const parts = text.split(/```/); let out = "";
+  parts.forEach((p, i) => {
+    if (i % 2) { const nl = p.indexOf("\n"); out += "<pre>" + esc(nl >= 0 ? p.slice(nl + 1) : p) + "</pre>"; }
+    else out += esc(p).replace(/`([^`\n]+)`/g, "<code>$1</code>").replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+  });
+  return out;
+}
+function add(cls, who) {
+  const m = document.createElement("div"); m.className = "msg " + cls;
+  m.innerHTML = '<div class="who">' + who + '</div><div class="body"></div>';
+  $("msgs").appendChild(m); return m.querySelector(".body");
+}
+function note(text) { add("sys", "revo").textContent = text; bottom(); }
+const bottom = () => { const m = $("msgs"); m.scrollTop = m.scrollHeight; };
+function setBusy(b) { busy = b; $("send").textContent = b ? "Stop" : "Send"; $("send").className = b ? "danger" : "primary"; }
+
+async function send() {
+  if (busy) { api("/api/stop", {method: "POST"}).catch(() => {}); return; }
+  const text = $("inp").value.trim(); if (!text) return;
+  if (dirty) await save();
+  add("user", "you").textContent = text; $("inp").value = "";
+  const body = add("ai", state.model || "revo");
+  let answer = "", span = null, think = null, status = document.createElement("div");
+  status.className = "dim"; status.textContent = "thinking…"; body.appendChild(status);
+  const t0 = performance.now(); let chunks = 0;
+  setBusy(true); bottom();
+  try {
+    const r = await api("/api/chat", {method: "POST", body: JSON.stringify({text})});
+    const rd = r.body.getReader(), dec = new TextDecoder(); let buf = "";
+    for (;;) {
+      const {value, done} = await rd.read(); if (done) break;
+      buf += dec.decode(value, {stream: true});
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 2);
+        if (!line.startsWith("data: ")) continue;
+        const ev = JSON.parse(line.slice(6));
+        if (ev.type === "text") {
+          if (!span) { span = document.createElement("div"); body.insertBefore(span, status); answer = ""; }
+          answer += ev.text; span.innerHTML = render(answer); chunks++;
+          status.textContent = (chunks / ((performance.now() - t0) / 1000)).toFixed(1) + " tokens/s";
+        } else if (ev.type === "reasoning") {
+          if (!think) { think = document.createElement("div"); think.className = "think"; body.insertBefore(think, status); }
+          think.textContent += ev.text; think.scrollTop = think.scrollHeight;
+        } else if (ev.type === "progress") {
+          if (ev.thermal) status.textContent = ev.thermal.label;
+          else if (ev.total) status.textContent = "reading " + ev.processed + " of " + ev.total + " tokens…";
+        } else if (ev.type === "tool_call") {
+          span = null; think = null;
+          const t = document.createElement("div"); t.className = "tool";
+          t.textContent = "▸ " + ev.name + " " + Object.entries(ev.args).map(([k, v]) => k + "=" + String(v).slice(0, 200)).join("  ");
+          body.insertBefore(t, status); status.textContent = "running " + ev.name + "…";
+        } else if (ev.type === "tool_result") {
+          const t = document.createElement("div"); t.className = "tool " + (ev.ok ? "ok" : "bad");
+          t.textContent = (ev.text || (ev.ok ? "done" : "failed")).slice(0, 1200);
+          body.insertBefore(t, status); status.textContent = "reading the result…";
+          if (["write_file", "edit_file", "run_command"].includes(ev.name)) {
+            reloadTree();
+            if (current && !dirty) getJ("/api/file?path=" + encodeURIComponent(current)).then(f => { if (!dirty) $("editor").value = f.text; }).catch(() => {});
+          }
+        } else if (ev.type === "approval") {
+          const a = document.createElement("div"); a.className = "ask";
+          a.innerHTML = "<b>Allow " + esc(ev.name) + "?</b><pre>" + esc(Object.entries(ev.args).map(([k, v]) => k + ": " + v).join("\n")) +
+            '</pre><div class="row"><button class="primary" data-a="yes">Allow</button><button data-a="always">Always allow this</button><button class="danger" data-a="no">Refuse</button></div>';
+          body.insertBefore(a, status); status.textContent = "waiting for your answer…";
+          a.querySelectorAll("button").forEach(b => b.onclick = async () => {
+            try { await postJ("/api/approve", {id: ev.id, answer: b.dataset.a}); } catch (e) {}
+            a.querySelector(".row").textContent = b.dataset.a === "no" ? "refused" : "allowed";
+          });
+        } else if (ev.type === "error") {
+          const t = document.createElement("div"); t.className = "bad"; t.textContent = ev.text; body.insertBefore(t, status);
+        } else if (ev.type === "done") {
+          status.textContent = ev.stopped ? "stopped" : (chunks ? chunks + " tokens in " + ((performance.now() - t0) / 1000).toFixed(0) + " s" : "");
+        }
+        bottom();
+      }
+    }
+  } catch (e) { status.className = "bad"; status.textContent = e.message; }
+  setBusy(false);
+}
+$("send").onclick = send;
+$("inp").addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
+
+/* ---------- model hub ---------- */
+const tierCls = t => "tier " + ({"low end": "low", "mid range": "mid", "high end": "high"}[t] || "work");
+let hubTimer = null;
+$("hubbtn").onclick = () => $("hub").classList.contains("on") ? closeHub() : openHub();
+function closeHub() { $("hub").classList.remove("on"); $("hubbtn").textContent = "Model hub"; clearInterval(hubTimer); }
+async function openHub(detail) {
+  $("hub").classList.add("on"); $("hubbtn").textContent = "Back to work";
+  clearInterval(hubTimer);
+  await drawHub(detail);
+  hubTimer = setInterval(() => { if (!hubDetail || hubJobs) drawHub(hubDetail, true); }, 3000);
+}
+let hubDetail = null, hubJobs = false;
+const openFolds = new Set();
+async function drawHub(detail, quiet) {
+  hubDetail = detail || null;
+  let h;
+  try { h = await getJ("/api/hub"); } catch (e) { $("hub").textContent = e.message; return; }
+  hubJobs = h.jobs.some(j => j.state === "downloading");
+  let html = "";
+  if (h.jobs.length) {
+    html += "<h2>Downloads</h2><table>" + h.jobs.map(j => {
+      const pct = j.total ? Math.round(100 * j.done / j.total) : 0;
+      const s = j.state === "downloading" ? '<span class="bar"><i style="width:' + pct + '%"></i></span> ' + pct + "% of " + (j.total / 1e9).toFixed(1) + " GB"
+        : j.state === "done" ? '<span class="rec">downloaded</span>' : '<span class="bad">failed: ' + esc(j.error) + "</span>";
+      return "<tr><td>" + esc(j.model) + "</td><td>" + esc(j.quant) + "</td><td>" + s + "</td></tr>"; }).join("") + "</table>";
+  }
+  html += "<h2>On this computer</h2>";
+  if (!h.installed.length) html += '<p class="dim">Nothing downloaded yet. Pick a model below.</p>';
+  else html += "<table><tr><th>model</th><th>size</th><th></th><th>made for</th><th></th><th></th></tr>" + h.installed.map(m =>
+    "<tr><td>" + esc(m.model) + "</td><td>" + esc(m.quant) + "</td><td>" + m.gb + " GB</td><td><span class='" + tierCls(m.tier) + "'>" + m.tier + "</span></td><td>" +
+    (m.runs ? '<button class="primary" data-use="' + esc(m.model) + "|" + esc(m.quant) + '">Use</button>' : '<span class="warn">revo\'s engine cannot run this one yet</span>') +
+    '</td><td><button class="danger" data-del="' + esc(m.model) + "|" + esc(m.quant) + "|" + m.gb + '">Delete</button></td></tr>').join("") + "</table>";
+  if (hubDetail) html += await filesHtml(hubDetail);
+  const card = m => '<div class="card' + (m.runs ? "" : " off") + '" data-m="' + esc(m.alias) + '"><b>' + esc(m.alias) + "</b> " +
+      (m.best ? '<span class="rec">recommended for this PC</span>' : "") + "<small>" + m.params + "B" + (m.moe ? " · mixture of experts" : "") +
+      (m.runs ? "" : " · not runnable yet") + "</small>" +
+      (m.quant ? "<small>for this PC: <b>" + esc(m.quant) + "</b> · about " + m.gb + " GB" + (m.ssd ? " · runs partly from the SSD" : "") + "</small>" : "") +
+      "<small>" + esc(m.note) + "</small>" +
+      (m.quant && m.here ? (m.installed ? '<small class="dim">downloaded</small>' :
+        '<button class="primary" data-dl="' + esc(m.alias) + "|" + esc(m.quant) + "|" + m.gb + '">Download ' + esc(m.quant) + "</button>") : "") + "</div>";
+  const fold = (id, title, list) => !list.length ? "" : '<details data-fold="' + id + '"' + (openFolds.has(id) ? " open" : "") + "><summary>" + title + " (" + list.length + ')</summary><div class="models">' + list.map(card).join("") + "</div></details>";
+  const here = h.models.filter(m => m.runs && m.here), bigger = h.models.filter(m => m.runs && !m.here), later = h.models.filter(m => !m.runs);
+  html += '<h2>Models for this computer</h2><p class="dim">Each card shows the size this computer should download. Click a card for every other size.</p><div class="models">' + here.map(card).join("") + "</div>" +
+    fold("bigger", "Bigger models, for more powerful computers", bigger) + fold("later", "Models revo's engine cannot run yet", later) +
+    '<h2>Any other model</h2><p><input id="hq" size="44" placeholder="any model name, or a HuggingFace user/repo"> <button id="hgo">Show sizes</button></p>';
+  const keep = quiet && $("hq") ? $("hq").value : "", top = $("hub").scrollTop;
+  $("hub").innerHTML = html; if ($("hq")) $("hq").value = keep; $("hub").scrollTop = quiet ? top : 0;
+  $("hub").querySelectorAll("[data-m]").forEach(c => c.onclick = e => { if (e.target.tagName !== "BUTTON") drawHub(c.dataset.m); });
+  $("hub").querySelectorAll("[data-fold]").forEach(d => d.ontoggle = () => d.open ? openFolds.add(d.dataset.fold) : openFolds.delete(d.dataset.fold));
+  $("hgo").onclick = () => $("hq").value.trim() && drawHub($("hq").value.trim());
+  $("hq").onkeydown = e => { if (e.key === "Enter") $("hgo").onclick(); };
+  $("hub").querySelectorAll("[data-use]").forEach(b => b.onclick = async () => {
+    const [m, q] = b.dataset.use.split("|");
+    try { await postJ("/api/model", {model: m, quant: q}); closeHub(); note("Loading " + m + " @ " + q + "…"); poll(); } catch (e) { alert(e.message); }
+  });
+  $("hub").querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {
+    const [m, q, gb] = b.dataset.del.split("|");
+    if (!confirm("Delete " + m + " @ " + q + " (" + gb + " GB) from this computer?")) return;
+    try { const r = await postJ("/api/hub/delete", {model: m, quant: q}); alert("Deleted. " + r.freed_gb + " GB freed."); } catch (e) { alert(e.message); }
+    drawHub(hubDetail);
+  });
+  $("hub").querySelectorAll("[data-dl]").forEach(b => b.onclick = async () => {
+    const [m, q, gb] = b.dataset.dl.split("|");
+    if (!confirm("Download " + m + " @ " + q + " (" + gb + " GB)?")) return;
+    try { await postJ("/api/hub/download", {model: m, quant: q}); } catch (e) { alert(e.message); }
+    drawHub(hubDetail);
+  });
+}
+async function filesHtml(model) {
+  let f;
+  try { f = await getJ("/api/hub/files?model=" + encodeURIComponent(model)); }
+  catch (e) { return '<h2>' + esc(model) + '</h2><p class="bad">' + esc(e.message) + "</p>"; }
+  return "<h2>" + esc(f.alias) + ' <span class="dim" style="font-weight:400">' + f.params + "B · " + esc(f.repo) + "</span></h2>" +
+    '<p class="dim">' + esc(f.note) + " Pick any size. The label says which class of computer it is made for: low end = 8 GB RAM, mid range = 16 GB, high end = 32–64 GB, workstation = more. " +
+    f.disk_free_gb + " GB of disk is free.</p>" +
+    (() => {
+      const head = "<table><tr><th>size</th><th></th><th>made for</th><th>fits this PC's RAM</th><th>engine</th><th></th><th></th></tr>";
+      const row = r => "<tr><td>" + esc(r.quant) + "</td><td>" + r.gb + " GB</td><td><span class='" + tierCls(r.tier) + "'>" + r.tier + "</span></td><td>" +
+        ({yes: "yes", tight: '<span class="warn">only with other apps closed</span>', no: '<span class="warn">no: runs from the SSD, slow</span>'}[r.ram]) + "</td><td>" +
+        (r.runs ? "runs" : '<span class="bad">not supported yet</span>') + "</td><td>" +
+        (r.recommended ? '<span class="rec">recommended for this PC</span> ' : "") + (r.risky ? '<span class="dim">lowest quality</span>' : "") + "</td><td>" +
+        (r.installed ? '<span class="dim">downloaded</span>' : r.room < 0 ? '<span class="bad">not enough disk</span>' :
+          '<button' + (r.recommended ? ' class="primary"' : "") + ' data-dl="' + esc(f.alias) + "|" + esc(r.quant) + "|" + r.gb + '">Download</button>') + "</td></tr>";
+      // this computer's size first, then the others that fit, biggest first
+      const fits = f.files.filter(r => r.recommended || r.ram !== "no").sort((a, b) => (b.recommended - a.recommended) || (b.gb - a.gb));
+      const big = f.files.filter(r => !r.recommended && r.ram === "no").sort((a, b) => a.gb - b.gb);
+      const id = "sizes:" + f.alias;
+      return head + fits.map(row).join("") + "</table>" + (big.length ? '<details data-fold="' + esc(id) + '"' + (openFolds.has(id) ? " open" : "") +
+        "><summary>Bigger sizes, for more powerful computers (" + big.length + ")</summary>" + head + big.map(row).join("") + "</table></details>" : "");
+    })();
+}
+window.addEventListener("beforeunload", e => { if (dirty) { e.preventDefault(); e.returnValue = ""; } });
+</script>
+</body>
+</html>

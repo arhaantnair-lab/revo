@@ -1,0 +1,359 @@
+"""Build and load revocore, the compiled half of revo's own engine.
+
+The C source ships with revo and is compiled on the machine that runs it, so
+the binary is always built for the CPU it executes on. Needs gcc or clang;
+`revo doctor` says which was found.
+"""
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Optional
+
+from ..config import revo_home
+
+SRC_DIR = Path(__file__).parent / "core"
+SUPPORTED_TYPES = {12: "q4_k", 13: "q5_k", 14: "q6_k", 17: "iq2_xs",
+                   18: "iq3_xxs", 21: "iq3_s", 22: "iq2_s", 23: "iq4_xs",
+                   10: "q2_k", 19: "iq1_s", 29: "iq1_m", 11: "q3_k", 16: "iq2_xxs"}
+# 32 weights to a block: what a matrix whose width is not a multiple of 256
+# has to be stored in (gpt-oss is 2880 wide). Slower path, one token at a time.
+BLOCK32_TYPES = {2: "q4_0", 6: "q5_0", 8: "q8_0", 20: "iq4_nl", 39: "mxfp4"}
+ALL_TYPES = {**SUPPORTED_TYPES, **BLOCK32_TYPES}
+
+_P = ctypes.c_void_p
+
+
+class RcLayer(ctypes.Structure):
+    _fields_ = [("tq", ctypes.c_int32), ("tk", ctypes.c_int32),
+                ("tv", ctypes.c_int32), ("to", ctypes.c_int32),
+                ("tg", ctypes.c_int32), ("tu", ctypes.c_int32),
+                ("td", ctypes.c_int32), ("window", ctypes.c_int32),
+                ("q", _P), ("k", _P), ("v", _P), ("o", _P),
+                ("g", _P), ("u", _P), ("d", _P), ("router", _P),
+                ("attn_norm", _P), ("ffn_norm", _P),
+                ("q_norm", _P), ("k_norm", _P),
+                ("kq", _P), ("vq", _P), ("ks", _P), ("vs", _P),
+                ("bq", _P), ("bk", _P), ("bv", _P), ("bo", _P),
+                ("sinks", _P), ("b_router", _P), ("bg", _P), ("bu", _P),
+                ("bd", _P),
+                ("kind", ctypes.c_int32), ("tz", ctypes.c_int32),
+                ("tba", ctypes.c_int32), ("tso", ctypes.c_int32),
+                ("tsg", ctypes.c_int32), ("tsu", ctypes.c_int32),
+                ("tsd", ctypes.c_int32), ("pad3", ctypes.c_int32),
+                ("z", _P), ("ba", _P), ("so", _P),
+                ("conv", _P), ("ssm_dt", _P), ("ssm_a", _P), ("ssm_norm", _P),
+                ("conv_state", _P), ("S", _P),
+                ("sg", _P), ("su", _P), ("sd", _P), ("sh_gate", _P),
+                ("tal", ctypes.c_int32), ("ktile", ctypes.c_int32), ("al", _P),
+                ("tqa", ctypes.c_int32), ("tqb", ctypes.c_int32),
+                ("tkva", ctypes.c_int32), ("tkb", ctypes.c_int32),
+                ("tvb", ctypes.c_int32), ("n_ff_l", ctypes.c_int32),
+                ("qa", _P), ("qb", _P), ("kva", _P), ("kb", _P), ("vb", _P),
+                ("qa_norm", _P), ("kva_norm", _P), ("probs_b", _P), ("mk", _P),
+                ("xc", _P), ("post_attn", _P), ("post_ffn", _P),
+                ("cos", _P), ("sin", _P),
+                ("q_mul", ctypes.c_float), ("fused", ctypes.c_int32),
+                ("thad", ctypes.c_int32), ("thau", ctypes.c_int32),
+                ("thfd", ctypes.c_int32), ("thfu", ctypes.c_int32),
+                ("had", _P), ("hau", _P), ("hfd", _P), ("hfu", _P),
+                ("han", _P), ("hfn", _P),
+                ("tpk", ctypes.c_int32), ("tpv", ctypes.c_int32),
+                ("pk", _P), ("pv", _P), ("pnk", _P), ("pnq", _P), ("pnc", _P),
+                ("pconv", _P), ("phist", _P)]
+
+
+class RcModel(ctypes.Structure):
+    _fields_ = [("n_layer", ctypes.c_int32), ("n_embd", ctypes.c_int32),
+                ("n_head", ctypes.c_int32), ("n_kv", ctypes.c_int32),
+                ("hd", ctypes.c_int32), ("n_ff", ctypes.c_int32),
+                ("n_expert", ctypes.c_int32), ("n_used", ctypes.c_int32),
+                ("moe_norm", ctypes.c_int32), ("t_out", ctypes.c_int32),
+                ("eps", ctypes.c_float), ("min_w", ctypes.c_float),
+                ("n_vocab", ctypes.c_int64),
+                ("out", _P), ("out_norm", _P), ("cos", _P), ("sin", _P),
+                ("layers", ctypes.POINTER(RcLayer)),
+                ("act", ctypes.c_int32), ("gating", ctypes.c_int32),
+                ("rope_pairs", ctypes.c_int32), ("n_rot", ctypes.c_int32),
+                ("q_gate", ctypes.c_int32), ("nk", ctypes.c_int32),
+                ("nv", ctypes.c_int32), ("d_state", ctypes.c_int32),
+                ("d_conv", ctypes.c_int32), ("n_ff_sh", ctypes.c_int32),
+                ("resid_scale", ctypes.c_float), ("attn_scale", ctypes.c_float),
+                ("q_rank", ctypes.c_int32), ("kv_rank", ctypes.c_int32),
+                ("hk_mla", ctypes.c_int32), ("hv_mla", ctypes.c_int32),
+                ("n_ff_max", ctypes.c_int32), ("n_group", ctypes.c_int32),
+                ("w_scale", ctypes.c_float), ("topk_group", ctypes.c_int32),
+                ("w_in", ctypes.c_int32), ("pad6", ctypes.c_int32),
+                ("hc", ctypes.c_int32), ("hc_rank", ctypes.c_int32),
+                ("z_sigmoid", ctypes.c_int32), ("ple_dim", ctypes.c_int32),
+                ("ple_k", ctypes.c_int32), ("ple_dil", ctypes.c_int32),
+                ("t_ohd", ctypes.c_int32), ("t_ohu", ctypes.c_int32),
+                ("ohd", _P), ("ohu", _P), ("ohn", _P), ("ple_emb", _P)]
+
+
+_lib: Optional[ctypes.CDLL] = None
+_err: str = ""
+
+
+def bin_dir() -> Path:
+    d = revo_home() / "bin"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def machine() -> str:
+    import platform
+    m = (os.environ.get("PROCESSOR_ARCHITECTURE", "") or platform.machine()).lower()
+    return {"amd64": "x86_64", "x64": "x86_64", "aarch64": "arm64"}.get(m, m)
+
+
+def _cpu_has_avx2() -> bool:
+    """Whether the hand-written kernels can run here."""
+    if machine() != "x86_64":
+        return False
+    try:
+        if sys.platform == "win32":
+            k32 = ctypes.WinDLL("kernel32")
+            return bool(k32.IsProcessorFeaturePresent(40))      # PF_AVX2
+        if sys.platform == "darwin":
+            out = subprocess.run(["sysctl", "-n", "machdep.cpu.leaf7_features"],
+                                 capture_output=True, text=True).stdout
+            return "AVX2" in out
+        return " avx2 " in (" " + open("/proc/cpuinfo").read().replace("\n", " ") + " ")
+    except Exception:
+        return True
+
+
+def variant() -> str:
+    """'avx2' for Intel/AMD with AVX2, 'portable' for everything else
+    (Apple Silicon, ARM Linux, older x86)."""
+    if os.environ.get("REVO_CORE_PORTABLE"):
+        return "portable"
+    return "avx2" if _cpu_has_avx2() else "portable"
+
+
+def _source_hash() -> str:
+    h = hashlib.sha1()
+    for name in ("revocore.c", "tables.h", "portable.h", "iq1.h"):
+        h.update((SRC_DIR / name).read_bytes())
+    h.update(os.environ.get("REVO_CORE_CFLAGS", "").encode())
+    return h.hexdigest()[:12]
+
+
+def lib_path() -> Path:
+    ext = {"win32": "dll", "darwin": "dylib"}.get(sys.platform, "so")
+    return bin_dir() / f"revocore-{variant()}-{_source_hash()}.{ext}"
+
+
+def find_compiler() -> Optional[str]:
+    for name in ("gcc", "clang", "cc"):
+        p = shutil.which(name)
+        if p:
+            return p
+    return None
+
+
+def _compile_commands(cc: str, out: Path) -> list[list[str]]:
+    """Commands to try, best first. The last has no OpenMP: one thread, but
+    it builds anywhere there is a C compiler."""
+    src = str(SRC_DIR / "revocore.c")
+    base = [cc, "-O3", "-shared", "-fPIC", "-o", str(out), src, "-lm"]
+    if variant() == "avx2":
+        tune = ["-march=haswell"]                       # AVX2 + FMA + F16C
+    elif machine() == "arm64":
+        tune = ["-DRC_PORTABLE", "-mcpu=native"]
+    else:
+        tune = ["-DRC_PORTABLE"]
+    tune += os.environ.get("REVO_CORE_CFLAGS", "").split()   # extra flags, for experiments
+    cmds = [base[:2] + tune + ["-fopenmp"] + base[2:]]
+    if sys.platform == "darwin":
+        # Apple's clang has OpenMP only through Homebrew's libomp
+        for root in ("/opt/homebrew/opt/libomp", "/usr/local/opt/libomp"):
+            if Path(root).exists():
+                cmds.append(base[:2] + tune + ["-Xclang", "-fopenmp",
+                                               f"-I{root}/include"] + base[2:]
+                            + [f"-L{root}/lib", "-lomp"])
+    if machine() == "arm64":
+        cmds.append(base[:2] + ["-DRC_PORTABLE", "-fopenmp"] + base[2:])
+    cmds.append(base[:2] + tune + base[2:])
+    return cmds
+
+
+def _copy_runtime(cc: Optional[str], out: Path) -> None:
+    """MinGW's OpenMP runtime is four DLLs; keep copies beside the core so it
+    loads no matter what is on PATH later."""
+    if sys.platform != "win32" or not cc:
+        return
+    ccdir = Path(cc).parent
+    for dll in ("libgomp-1.dll", "libwinpthread-1.dll",
+                "libgcc_s_seh-1.dll", "libdl.dll"):
+        src = ccdir / dll
+        if src.exists() and not (out.parent / dll).exists():
+            try:
+                shutil.copy2(src, out.parent / dll)
+            except Exception:
+                pass
+
+
+def build(force: bool = False) -> tuple[Optional[Path], str]:
+    """Compile the core if this exact source has not been built yet."""
+    out = lib_path()
+    if out.exists() and not force:
+        _copy_runtime(find_compiler(), out)
+        return out, ""
+    cc = find_compiler()
+    if cc is None:
+        return None, ("no C compiler found (looked for gcc, clang). revo's own "
+                      "engine is compiled on your machine; install one, or use "
+                      "--engine numpy (slow, needs no compiler)")
+    last = ""
+    for cmd in _compile_commands(cc, out):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        except Exception as e:
+            last = f"compiler failed to run: {e}"
+            continue
+        if r.returncode == 0 and out.exists():
+            break
+        last = "compile failed:\n" + (r.stderr or r.stdout)[-1500:]
+    else:
+        return None, last
+    _copy_runtime(cc, out)
+    for old in out.parent.glob(f"revocore-{variant()}-*"):
+        if old != out:
+            try:
+                old.unlink()
+            except Exception:
+                pass
+    return out, ""
+
+
+def full_speed() -> bool:
+    """Tell Windows this process is not background work.
+
+    Windows 11 decides per process whether it may be slowed down to save
+    power ("efficiency mode"). For a console program it often decides yes,
+    and on a processor with fast and slow cores that puts the whole model on
+    the slow ones: measured here, the eight fast threads sat at 6-10% busy
+    while the four slow cores did the work, at under half the speed. This
+    opts the process out. REVO_ECO=1 leaves Windows to decide."""
+    if sys.platform != "win32" or os.environ.get("REVO_ECO"):
+        return False
+    try:
+        class _Throttle(ctypes.Structure):
+            _fields_ = [("Version", ctypes.c_ulong), ("ControlMask", ctypes.c_ulong),
+                        ("StateMask", ctypes.c_ulong)]
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.SetProcessInformation.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+        st = _Throttle(1, 1, 0)       # control execution speed; state: not throttled
+        return bool(k32.SetProcessInformation(
+            k32.GetCurrentProcess(), 4, ctypes.byref(st), ctypes.sizeof(st)))
+    except Exception:
+        return False
+
+
+def load() -> Optional[ctypes.CDLL]:
+    """The loaded library, or None (see `error()`)."""
+    global _lib, _err
+    if _lib is not None:
+        return _lib
+    full_speed()
+    path, why = build()
+    if path is None:
+        _err = why
+        return None
+    try:
+        if sys.platform == "win32":
+            os.add_dll_directory(str(path.parent))
+        lib = ctypes.CDLL(str(path))
+    except Exception as e:
+        _err = f"could not load {path.name}: {e}"
+        return None
+
+    c = ctypes
+    i64, i32, f32 = c.c_int64, c.c_int, c.c_float
+    vp = c.c_void_p
+    lib.rc_init.restype = i32
+    lib.rc_kernels.restype = i32
+    lib.rc_set_threads.argtypes = [i32]
+    lib.rc_get_threads.restype = i32
+    lib.rc_block_bytes.argtypes = [i32]; lib.rc_block_bytes.restype = i32
+    lib.rc_dequant.argtypes = [i32, vp, i64, vp]; lib.rc_dequant.restype = i32
+    lib.rc_gemm.argtypes = [i32, vp, i64, i64, vp, i32, vp]
+    lib.rc_gemm.restype = i32
+    lib.rc_moe.argtypes = [i32, vp, i32, vp, i32, vp, i32, i64, i64, vp, i32,
+                           vp, vp, i32, vp]
+    lib.rc_moe.restype = i32
+    lib.rc_attn.argtypes = [vp, vp, vp, vp, vp, i64, i32, i32, i32, i32, f32,
+                            vp]
+    lib.rc_attn.restype = i32
+    lib.rc_quant_rows.argtypes = [vp, i64, i32, vp, vp]
+    lib.rc_quant_rows.restype = None
+    lib.rc_decode.argtypes = [ctypes.POINTER(RcModel), vp, i64, vp, vp]
+    lib.rc_decode.restype = i32
+    lib.rc_exp.argtypes = [vp, i64, vp]
+    lib.rc_block_elems.argtypes = [i32]; lib.rc_block_elems.restype = i32
+    lib.rc_set_prefetch.argtypes = [i32]; lib.rc_set_prefetch.restype = None
+    lib.rc_pool_yield.argtypes = [i32]; lib.rc_pool_yield.restype = None
+    if os.environ.get("REVO_POOL_YIELD", "") == "0":
+        lib.rc_pool_yield(0)
+    lib.rc_xc_open.argtypes = [ctypes.c_char_p]; lib.rc_xc_open.restype = i32
+    lib.rc_xc_new.argtypes = [i32, i32, vp, vp, vp]; lib.rc_xc_new.restype = vp
+    lib.rc_xc_warm.argtypes = [vp, vp, i32, vp]; lib.rc_xc_warm.restype = i32
+    lib.rc_xc_held.argtypes = [vp, vp, i32]; lib.rc_xc_held.restype = i32
+    lib.rc_xc_new_pool.argtypes = [i32, i32, vp, vp, vp]; lib.rc_xc_new_pool.restype = vp
+    lib.rc_xc_new_shared.argtypes = [vp, i32, vp, vp, vp]; lib.rc_xc_new_shared.restype = vp
+    lib.rc_xc_free.argtypes = [vp]; lib.rc_xc_free.restype = None
+    lib.rc_xc_set_direct.argtypes = [i32]; lib.rc_xc_set_direct.restype = None
+    lib.rc_xc_io.argtypes = [vp, vp, i32]; lib.rc_xc_io.restype = None
+    lib.rc_look_stats.argtypes = [i32, vp]; lib.rc_look_stats.restype = None
+    lib.rc_xc_set_look.argtypes = [i32, i32]; lib.rc_xc_set_look.restype = None
+    lib.rc_xc_times.argtypes = [vp, vp, vp, i32]; lib.rc_xc_times.restype = None
+    lib.rc_xc_handles.argtypes = [i32]; lib.rc_xc_handles.restype = i32
+    lib.rc_xc_load.argtypes = [i32, ctypes.c_int64, vp, ctypes.c_int64]; lib.rc_xc_load.restype = i32
+    lib.rc_xc_set_near.argtypes = [i32]; lib.rc_xc_set_near.restype = None
+    lib.rc_route_test.argtypes = [ctypes.c_float, ctypes.c_float, i32, i32, ctypes.c_float]; lib.rc_route_test.restype = None
+    lib.rc_xc_close.argtypes = [i32]; lib.rc_xc_close.restype = None
+    lib.rc_xc_ahead.argtypes = [vp, vp, vp]; lib.rc_xc_ahead.restype = None
+    lib.rc_xc_stats.argtypes = [vp, vp, vp]; lib.rc_xc_stats.restype = None
+    lib.rc_prof.argtypes = [vp, i32]; lib.rc_prof.restype = None
+    lib.rc_gemv_any.argtypes = [i32, vp, i64, i64, vp, vp, vp]
+    lib.rc_gemv_any.restype = i32
+    lib.rc_moe_any.argtypes = [i32, vp, i32, vp, i32, vp, vp, vp, vp, i32, i64,
+                               i64, vp, i32, vp, vp, i32, i32, vp]
+    lib.rc_moe_any.restype = i32
+    lib.rc_attn_ext.argtypes = [vp, vp, vp, vp, vp, i64, i32, i32, i32, i32, f32,
+                                i64, vp, vp]
+    lib.rc_attn_ext.restype = i32
+    lib.rc_decode_any.argtypes = [ctypes.POINTER(RcModel), vp, i64, vp, vp]
+    lib.rc_decode_any.restype = i32
+    lib.rc_prompt_any.argtypes = [ctypes.POINTER(RcModel), vp, i64, i32, vp]
+    lib.rc_prompt_any.restype = i32
+    lib.rc_prompt_any_ok.argtypes = [ctypes.POINTER(RcModel)]
+    lib.rc_prompt_any_ok.restype = i32
+    lib.rc_exp.restype = None
+    if not lib.rc_init():
+        _err = "the compiled core does not match this CPU"
+        return None
+    _lib = lib
+    return lib
+
+
+def error() -> str:
+    return _err
+
+
+def describe() -> str:
+    """One line for `revo doctor`."""
+    lib = load()
+    if lib is None:
+        return ""
+    kind = "AVX2 kernels" if lib.rc_kernels() else "portable kernels"
+    return f"{kind}, {lib.rc_get_threads()} threads, {machine()} {sys.platform}"
