@@ -28,7 +28,7 @@ All measured with revo's own engine on one machine. Speeds are the figure
 | Processor | Intel Core i5-12450H (12th gen): 4 performance + 4 efficiency cores, 12 threads, 2.0 GHz nominal |
 | Memory | 16 GB LPDDR4X-4267, soldered (8 x 2 GB) |
 | Drive | WD Blue SN5000 500 GB, NVMe |
-| Graphics | Intel UHD (integrated), not used for these numbers (a separate graphics card or an Apple Silicon Mac's GPU is used automatically when the model fits on it; built-in Intel/AMD graphics like this one are left alone because the processor is faster. See "Running on a GPU") |
+| Graphics | Intel UHD (integrated), not used for these numbers (a GPU is now used by default when the model fits on it, this one included, but the 35B does not fit here so it ran on the processor. See "Running on a GPU") |
 | System | Windows 11 (build 26300), "Balanced" power plan |
 | Built with | gcc 13.2 (MinGW-w64), `-O3 -march=haswell` (AVX2 kernels), Python 3.11 |
 
@@ -741,11 +741,15 @@ one set of shaders for all of them.
 - **The weights stay as the file stores them.** A 2-bit expert is 2 bits a
   weight on the GPU too, unpacked inside the shader as it is multiplied. A
   model takes the same room on the GPU as its file; nothing is expanded.
-- **It chooses by itself.** `--device auto` (the default) uses a separate
-  graphics card, or an Apple Silicon Mac's GPU, when the model is one it
-  covers and fits. Otherwise the processor is used exactly as before, and
-  `revo doctor` says which and why. `--device gpu` takes any graphics
-  processor, built-in ones included; `--device cpu` never does.
+- **The GPU is the default.** `--device auto` (the default) uses the
+  graphics processor whenever there is one (a separate card first, else
+  the one built into the processor) and the model is one it covers and
+  fits. With no GPU, or a model that does not fit, the processor is used
+  exactly as before, and `revo doctor` says which and why. A built-in GPU
+  keeps its copy of the weights in the machine's RAM, so there the model
+  has to fit in free RAM with 2 GB to spare. `--device gpu` skips that
+  check; `--device cpu` never uses a GPU. Whether built-in Intel or AMD
+  graphics beat the processor has not been measured.
   `REVO_DEVICE` and `device` in the config do the same.
 - **What it covers.** The Qwen3 and Qwen3.5 layouts (ordinary attention,
   gated attention, delta-net layers, a mixture of experts with or without a

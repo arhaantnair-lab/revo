@@ -412,16 +412,20 @@ class CoreEngine(Engine):
                    f"{m.blas_threads} threads, context {m.n_ctx:,}")
             if m.on_gpu:
                 on_log(f"running on the GPU: {m._gpu.describe()}")
-            elif m.gpu_note and (m.device_wanted == "gpu" or self._gpu_expected()):
+            elif self._gpu_worth_a_line(m):
                 on_log(f"running on the processor: {m.gpu_note}")
 
     @staticmethod
-    def _gpu_expected() -> bool:
-        """An Apple Silicon Mac always has a GPU worth using, so there the
-        reason it is not being used is worth a line."""
-        import platform
-        import sys
-        return sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64")
+    def _gpu_worth_a_line(m) -> bool:
+        """Say why the processor is running the model when there is a GPU
+        that could have, or one was asked for. A machine with no GPU (or
+        without the wgpu package) runs as it always has, without a remark."""
+        note = getattr(m, "gpu_note", "")
+        if not note:
+            return False
+        if getattr(m, "device_wanted", "") == "gpu":
+            return True
+        return not note.startswith(("no graphics processor", "the wgpu package"))
 
     # -- which experts were in memory, kept between runs -------------------
     def _hot_path(self) -> Path:

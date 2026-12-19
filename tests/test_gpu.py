@@ -304,3 +304,20 @@ def test_a_plain_qwen3_model_on_the_gpu_matches_the_processor(tmp_path):
     finally:
         c.close()
         g.close()
+
+
+def test_auto_takes_the_gpu_and_a_model_too_big_for_shared_memory_stays(tmp_path, monkeypatch):
+    from revo.native.fast import FastModel
+    assert gpu.choose("auto")["name"] == gpu.choose("gpu")["name"]
+    path = _build(tmp_path, np.random.default_rng(9))
+    m = FastModel(path, n_ctx=64, n_threads=2, device="auto")
+    try:
+        assert m.on_gpu, m.gpu_note
+        with pytest.raises(gpu.GpuUnavailable):
+            gpu.shared_memory_fits(type("M", (), {"file": type("F", (), {"paths": [path]})})(),
+                                   {"kind": "IntegratedGPU", "name": "x"}) \
+                if monkeypatch.setattr("psutil.virtual_memory",
+                                       lambda: type("V", (), {"available": 1 << 20})()) is None \
+                else None
+    finally:
+        m.close()

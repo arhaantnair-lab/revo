@@ -557,22 +557,35 @@ def wanted() -> str:
 def choose(device: str = "auto") -> dict:
     """The adapter to use, or GpuUnavailable saying why not.
 
-    auto takes a separate graphics card, or an Apple Silicon Mac's own GPU
-    (the same memory as the processor, and much faster at this). It leaves
-    an Intel or AMD chip's built-in graphics alone: that shares the
-    processor's memory bus and is the slower of the two. `gpu` takes
-    whatever there is."""
+    auto and gpu both take the best graphics processor there is: a separate
+    card first, then one built into the processor (an Apple Silicon Mac's,
+    or Intel or AMD graphics). With none, the processor runs the model as
+    it always has."""
     if device == "cpu":
         raise GpuUnavailable("the processor was asked for")
     found = adapters()
     if not found:
         raise GpuUnavailable("no graphics processor found")
-    best = found[0]
-    if device == "auto" and best["kind"] != "DiscreteGPU" and best["backend"] != "Metal":
+    return found[0]
+
+
+def shared_memory_fits(fm, ad: dict) -> None:
+    """A GPU built into the processor keeps its copy of the weights in the
+    machine's own RAM. When that copy does not fit in what is free, the
+    model stays on the processor, which reads the file in place."""
+    if ad["kind"] == "DiscreteGPU":
+        return
+    try:
+        import psutil
+        free = psutil.virtual_memory().available
+        size = sum(os.path.getsize(p) for p in fm.file.paths)
+    except Exception:
+        return
+    if size + (2 << 30) > free:
         raise GpuUnavailable(
-            f"{best['name']} is built into the processor and shares its memory; "
-            f"the processor is the faster of the two (--device gpu uses it anyway)")
-    return best
+            f"{ad['name']} shares the machine's RAM, and the model "
+            f"({size / 2**30:.1f} GB) does not fit in the {free / 2**30:.1f} GB "
+            f"that is free")
 
 
 # ------------------------------------------------------------- the decoder
@@ -585,6 +598,8 @@ class GpuDecoder:
         self.fm = fm
         self._why_not(fm)
         ad = choose(device)
+        if device != "gpu":               # asked for outright: try it anyway
+            shared_memory_fits(fm, ad)
         self.name, self.backend = ad["name"], ad["backend"]
         lim = ad["adapter"].limits
         self.max_bind = int(lim["max-storage-buffer-binding-size"])

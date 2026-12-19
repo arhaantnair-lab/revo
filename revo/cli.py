@@ -275,8 +275,7 @@ async def _build_engine(cfg: Config, args, *, need_model: bool = True):
                 fm = eng.model
                 if getattr(fm, "on_gpu", False):
                     ui.info(f"running on the GPU: {fm._gpu.describe()}")
-                elif getattr(fm, "gpu_note", "") and (
-                        getattr(fm, "device_wanted", "") == "gpu" or eng._gpu_expected()):
+                elif eng._gpu_worth_a_line(fm):
                     ui.info(f"running on the processor: {fm.gpu_note}")
                 if getattr(fm, "xc_slots", 0):
                     if fm.xc_note:
@@ -2076,10 +2075,10 @@ def build_parser() -> argparse.ArgumentParser:
                              "size (30B: 12, 80B: 12 or 20); -1 for no limit")
         sp.add_argument("--device", choices=["auto", "cpu", "gpu"], default="",
                         help="where the model is computed. auto (the default): "
-                             "a separate graphics card or an Apple Silicon "
-                             "Mac's GPU when the model fits on it, else the "
-                             "processor. gpu: any graphics processor, built-in "
-                             "ones included. cpu: the processor")
+                             "the graphics processor when there is one and the "
+                             "model fits on it, else the processor. gpu: the "
+                             "graphics processor even when memory looks too "
+                             "small. cpu: the processor")
         sp.add_argument("--max-temp", type=float, default=0, dest="max_temp",
                         help="pause generating when the machine reaches this "
                              "temperature in °C and carry on once it is 10 "
