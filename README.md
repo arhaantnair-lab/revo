@@ -46,7 +46,7 @@ from `revo bench`, and it says which.
 ## Install
 
 ```bash
-git clone <this repo> revo && cd revo
+git clone https://github.com/arhaantnair-lab/revo.git && cd revo
 pip install -e ".[all]"
 
 revo setup          # compiles revo's engine for this machine (needs gcc or clang)
