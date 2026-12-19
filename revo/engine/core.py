@@ -390,7 +390,9 @@ class CoreEngine(Engine):
             return FastModel(self.model_path, n_ctx=self.n_ctx,
                              n_threads=self.threads,
                              experts_used=self.experts,
-                             ram_cap_gb=self.ram_cap_gb)
+                             ram_cap_gb=self.ram_cap_gb,
+                             device=(os.environ.get("REVO_DEVICE", "")
+                                     or str(getattr(self.cfg, "device", "auto") or "auto")))
 
         t0 = time.time()
         if getattr(self.cfg, "battery_full_speed", True):
@@ -408,6 +410,18 @@ class CoreEngine(Engine):
             on_log(f"revo engine ready in {self._load_seconds:.1f}s: "
                    f"{m.cfg.n_layer} layers, {kind}, "
                    f"{m.blas_threads} threads, context {m.n_ctx:,}")
+            if m.on_gpu:
+                on_log(f"running on the GPU: {m._gpu.describe()}")
+            elif m.gpu_note and (m.device_wanted == "gpu" or self._gpu_expected()):
+                on_log(f"running on the processor: {m.gpu_note}")
+
+    @staticmethod
+    def _gpu_expected() -> bool:
+        """An Apple Silicon Mac always has a GPU worth using, so there the
+        reason it is not being used is worth a line."""
+        import platform
+        import sys
+        return sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64")
 
     # -- which experts were in memory, kept between runs -------------------
     def _hot_path(self) -> Path:
@@ -590,7 +604,7 @@ class CoreEngine(Engine):
         """Take up the window file a session left behind. Returns
         {"tokens": n, "window": n_ctx} when it did, {} when there is none or
         it does not belong to this model (it is then left alone)."""
-        if self.model is None or not session:
+        if self.model is None or not session or self.model.on_gpu:
             return {}
         folder = self._file_ctx_dir(session)
         try:

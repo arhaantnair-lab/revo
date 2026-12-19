@@ -56,6 +56,7 @@ class Config:
     ram_gb: float = 0.0              # hard cap on revo's RAM (Windows); 0 = none
     temp_pause_c: float = 92.0       # pause generating at this temperature; 0 = never
     temp_resume_c: float = 80.0      # ... and carry on once back down to this
+    device: str = "auto"             # auto, cpu or gpu: where the model is computed
     battery_full_speed: bool = True  # on battery, run the processor as on mains
     hold_back_pct: int = 90          # after a pause for heat, limit it to this; 100 = no limit
     ctx: int = 0                     # 0 = autopick

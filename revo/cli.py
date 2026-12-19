@@ -221,6 +221,9 @@ async def _build_engine(cfg: Config, args, *, need_model: bool = True):
                     ui.warn("this computer is on battery, so the processor is "
                             "held back: expect it slower until it is plugged in")
             cap = float(getattr(args, "ram", 0) or getattr(cfg, "ram_gb", 0) or 0)
+            dv = str(getattr(args, "device", "") or "")
+            if dv:
+                cfg.device = dv
             mt = float(getattr(args, "max_temp", 0) or 0)
             if mt:
                 cfg.temp_pause_c = mt if mt > 0 else 0.0      # -1 turns it off
@@ -270,6 +273,11 @@ async def _build_engine(cfg: Config, args, *, need_model: bool = True):
                         spinner="dots"):
                     await eng.start()
                 fm = eng.model
+                if getattr(fm, "on_gpu", False):
+                    ui.info(f"running on the GPU: {fm._gpu.describe()}")
+                elif getattr(fm, "gpu_note", "") and (
+                        getattr(fm, "device_wanted", "") == "gpu" or eng._gpu_expected()):
+                    ui.info(f"running on the processor: {fm.gpu_note}")
                 if getattr(fm, "xc_slots", 0):
                     if fm.xc_note:
                         ui.warn(fm.xc_note)
@@ -1878,6 +1886,20 @@ def cmd_doctor(cfg: Config, args) -> int:
     from .native import corelib as _corelib
     if _corelib.load() is not None:
         ui.ok(f"compiled and loaded: {_corelib.describe()}")
+        try:
+            from .native import gpu as _gpu
+            found = _gpu.adapters()
+            if not found:
+                ui.info("GPU: none found; models run on the processor")
+            else:
+                try:
+                    _gpu.choose("auto")
+                    ui.ok(f"GPU: {found[0]['name']} ({found[0]['backend']}) is used "
+                          f"for models that fit on it")
+                except _gpu.GpuUnavailable as e:
+                    ui.info(f"GPU: {e}")
+        except Exception as e:
+            ui.info(f"GPU: not used ({e})")
     else:
         why = (_corelib.error() or "no reason given").strip().splitlines()[0]
         msg = f"revo's engine is not available: {why} - run `revo setup`"
@@ -2052,6 +2074,12 @@ def build_parser() -> argparse.ArgumentParser:
                              "holding half its experts ran at about 0.6 of "
                              "its RAM speed). Default: a budget by model "
                              "size (30B: 12, 80B: 12 or 20); -1 for no limit")
+        sp.add_argument("--device", choices=["auto", "cpu", "gpu"], default="",
+                        help="where the model is computed. auto (the default): "
+                             "a separate graphics card or an Apple Silicon "
+                             "Mac's GPU when the model fits on it, else the "
+                             "processor. gpu: any graphics processor, built-in "
+                             "ones included. cpu: the processor")
         sp.add_argument("--max-temp", type=float, default=0, dest="max_temp",
                         help="pause generating when the machine reaches this "
                              "temperature in °C and carry on once it is 10 "

@@ -33,10 +33,13 @@ extras = ["prompt_toolkit>=3.0", "numpy>=1.24", "psutil>=5.9"]
 # so the BPE pre-tokeniser would split differently and produce wrong ids.
 # threadpoolctl caps BLAS threads, which measured 6.6x faster prefill.
 native = ["numpy>=1.24", "regex>=2023.0", "threadpoolctl>=3.0", "jinja2>=3.1"]
+# Running on a graphics processor (Metal, Vulkan, Direct3D) through WebGPU
+gpu = ["wgpu>=0.33"]
 all = [
     "fastapi>=0.110", "uvicorn>=0.29",
     "prompt_toolkit>=3.0", "numpy>=1.24", "psutil>=5.9",
     "regex>=2023.0", "threadpoolctl>=3.0", "jinja2>=3.1",
+    "wgpu>=0.33",
 ]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "gguf>=0.10"]
 

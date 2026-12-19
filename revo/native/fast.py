@@ -466,7 +466,7 @@ class FastModel:
     def __init__(self, path: str | Path, *, n_ctx: int = 4096,
                  on_progress=None, n_threads: int = 0, moe_norm: bool = True,
                  experts_used: int = 0, min_expert_weight: float = 0.0,
-                 ram_cap_gb: float = 0.0):
+                 ram_cap_gb: float = 0.0, device: str = ""):
         lib = corelib.load()
         if lib is None:
             raise Unsupported(corelib.error())
@@ -757,6 +757,29 @@ class FastModel:
         if self._any and self._c is None:
             raise Unsupported("a weight matrix of this file is stored in a "
                               "format revo's engine has no kernel for")
+        self._gpu = None
+        self.gpu_note = ""
+        self._start_gpu(device)
+
+    def _start_gpu(self, device: str = "") -> None:
+        """Run on the graphics processor when there is one worth using and
+        this model is one it can run (see gpu.py); otherwise stay on the
+        processor and remember why. device: auto, cpu or gpu; empty means
+        REVO_DEVICE, else auto."""
+        from . import gpu
+        self.device_wanted = want = (device or gpu.wanted()).lower()
+        if want == "cpu":
+            return
+        try:
+            self._gpu = gpu.GpuDecoder(self, want)
+        except gpu.GpuUnavailable as e:
+            self.gpu_note = str(e)
+        except Exception as e:           # a driver's own failure: the processor still works
+            self.gpu_note = f"the GPU could not be set up ({type(e).__name__}: {e})"
+
+    @property
+    def on_gpu(self) -> bool:
+        return getattr(self, "_gpu", None) is not None
 
     # -- a fixed amount of memory for the experts -----------------------------
     def _experts_on_drive(self, cap_gb: float) -> None:
@@ -970,6 +993,8 @@ class FastModel:
         if self.ple is not None:
             self.ple_hist[:] = 0.0
             self._ple_prev = []
+        if getattr(self, "_gpu", None) is not None:
+            self._gpu.reset()
         self.pos = 0
 
     # -- the cache in a file instead of in memory ----------------------------
@@ -994,6 +1019,12 @@ class FastModel:
         return n
 
     def recache(self, n_ctx: int, folder=None) -> int:
+        if self.on_gpu:
+            raise Unsupported("the conversation cache cannot be moved or resized "
+                              "while the model runs on the GPU (use --device cpu)")
+        return self._recache(n_ctx, folder)
+
+    def _recache(self, n_ctx: int, folder=None) -> int:
         """Move the conversation cache: into files under `folder` (the
         operating system keeps in memory only the parts in use and can drop
         the rest at any time), or back into memory when folder is None. The
@@ -1138,6 +1169,9 @@ class FastModel:
     def snapshot(self) -> None:
         if not self.rec:
             return
+        if self.on_gpu:
+            self._gpu.snapshot(self.pos)
+            return
         self._snaps[self.pos] = (self.rconv.copy(), self.rS.copy()) + (
             (self.ple_hist.copy(), list(self._ple_prev)) if self.ple is not None else ())
         for old in sorted(self._snaps)[:-3]:       # keep the newest three
@@ -1147,6 +1181,11 @@ class FastModel:
         """Forget everything after the first n tokens. Returns how many are
         kept, which for a model with running state can be fewer than n."""
         n = max(0, min(int(n), self.pos))
+        if self.on_gpu:
+            if self.rec and n != self.pos:
+                n = self._gpu.truncate(n)
+            self.pos = n
+            return n
         if self.rec and n != self.pos:
             at = max((p for p in self._snaps if p <= n), default=0)
             if at > 0:
@@ -1177,6 +1216,9 @@ class FastModel:
     def save_state(self, path: str | Path, tokens: list[int]) -> int:
         """Write the cache for the first len(tokens) positions. Returns bytes."""
         n = len(tokens)
+        if self.on_gpu:
+            raise Unsupported("saving the conversation cache is not available "
+                              "while the model runs on the GPU")
         if n > self.pos:
             raise ValueError("cannot save more tokens than are cached")
         path = Path(path)
@@ -1207,6 +1249,8 @@ class FastModel:
 
     def load_state(self, path: str | Path) -> list[int]:
         """Restore a saved cache. Returns its tokens ([] if it does not fit)."""
+        if self.on_gpu:
+            return []                     # the state lives on the GPU: read it again
         try:
             with np.load(path, allow_pickle=False) as z:
                 if str(z["magic"]) != STATE_MAGIC:
@@ -1515,6 +1559,13 @@ class FastModel:
         used = ctypes.c_int32(0)
         if self.pos >= self.n_ctx:
             raise ValueError(f"the window of {self.n_ctx} tokens is full")
+        if self._gpu is not None:
+            logits = self._gpu.decode(h, self.pos, want_logits)
+            self.pos += 1
+            self.tokens_run += 1
+            if logits is not None and self.logit_scale:
+                logits /= np.float32(self.logit_scale)
+            return logits
         if self.hc:
             h = np.ascontiguousarray(np.tile(h, self.hc))     # every stream starts the same
             if self.ple is not None:
@@ -1676,10 +1727,10 @@ class FastModel:
                              f"exceeds {self.n_ctx}")
         if n == 1 and self._c is not None:
             return self._decode_one(int(token_ids[0]))
-        if self._any:
+        if self._any or self._gpu is not None:
             outs = []
             done = 0
-            if n >= BATCH_MIN and not all_logits:
+            if n >= BATCH_MIN and not all_logits and self._gpu is None:
                 done = self._prompt_batch(token_ids[:n - BATCH_TAIL], n, on_progress)
             for i, tid in enumerate(token_ids):
                 if i < done:
@@ -1750,6 +1801,9 @@ class FastModel:
         self.pos = start + n
 
     def close(self) -> None:
+        if getattr(self, "_gpu", None) is not None:
+            self._gpu.close()
+            self._gpu = None
         if getattr(self, "_read_in_thread", None) is not None:
             self._read_in_stop.set()
             self._read_in_thread.join()

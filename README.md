@@ -28,7 +28,7 @@ All measured with revo's own engine on one machine. Speeds are the figure
 | Processor | Intel Core i5-12450H (12th gen): 4 performance + 4 efficiency cores, 12 threads, 2.0 GHz nominal |
 | Memory | 16 GB LPDDR4X-4267, soldered (8 x 2 GB) |
 | Drive | WD Blue SN5000 500 GB, NVMe |
-| Graphics | Intel UHD (integrated), not used (GPU inference is not implemented yet: revo detects a GPU and plans for it, but the engine runs on the processor only) |
+| Graphics | Intel UHD (integrated), not used for these numbers (a separate graphics card or an Apple Silicon Mac's GPU is used automatically when the model fits on it; built-in Intel/AMD graphics like this one are left alone because the processor is faster. See "Running on a GPU") |
 | System | Windows 11 (build 26300), "Balanced" power plan |
 | Built with | gcc 13.2 (MinGW-w64), `-O3 -march=haswell` (AVX2 kernels), Python 3.11 |
 
@@ -64,7 +64,8 @@ choosing experts and looking ahead 5, shared expert 2. A token reads about
 
 **Not measured.** Nothing has been run on Linux or macOS: those builds are
 compiled with a cross-compiler and the portable kernels pass the test suite
-on Windows, and that is all. No GPU, no other processor, and no model with
+on Windows, and that is all. No GPU speed (the GPU path has only run small
+test models on this laptop's built-in graphics), no other processor, and no model with
 all of its file in RAM on the current build. On a machine with enough RAM
 for the whole 12.1 GB file the drive reads and look-ahead go away, which on
 this processor would be about 19 tok/s; that is arithmetic from the
@@ -724,6 +725,57 @@ actually on battery with the new settings (the laptop was plugged in when
 this was finished), and the limit being applied by a real overheating pause
 rather than by hand.
 
+### Running on a GPU
+
+`revo/native/gpu.py` computes a token on the graphics processor instead of
+the cores: every matrix product, the delta-net and attention layers,
+choosing the experts and the vocabulary head are compute shaders, and the
+only thing that comes back per token is the row of scores to pick from. It
+goes through WebGPU (`pip install wgpu`, or `pip install -e ".[all]"`),
+which is Metal on a Mac, Vulkan on Linux and Direct3D or Vulkan on Windows:
+one set of shaders for all of them.
+
+- **On a Mac there is no separate VRAM.** An Apple Silicon Mac's GPU uses
+  the same memory as its processor, so "fits on the GPU" there means "fits
+  in RAM", and nothing has to be copied across a bus to get there.
+- **The weights stay as the file stores them.** A 2-bit expert is 2 bits a
+  weight on the GPU too, unpacked inside the shader as it is multiplied. A
+  model takes the same room on the GPU as its file; nothing is expanded.
+- **It chooses by itself.** `--device auto` (the default) uses a separate
+  graphics card, or an Apple Silicon Mac's GPU, when the model is one it
+  covers and fits. Otherwise the processor is used exactly as before, and
+  `revo doctor` says which and why. `--device gpu` takes any graphics
+  processor, built-in ones included; `--device cpu` never does.
+  `REVO_DEVICE` and `device` in the config do the same.
+- **What it covers.** The Qwen3 and Qwen3.5 layouts (ordinary attention,
+  gated attention, delta-net layers, a mixture of experts with or without a
+  shared expert) stored as F32, F16, Q4_K, Q5_K, Q6_K, IQ2_XXS or IQ3_XXS:
+  the formats of the Qwen3.5-35B UD-IQ2_M file among them. Not yet: Qwen4,
+  GLM-5 and other latent-attention models, gpt-oss, Gemma, Llama 4,
+  Granite, and other weight formats. Those run on the processor.
+- **All of the model has to fit.** A model bigger than its RAM limit reads
+  experts from the drive, and that path is the processor's. Splitting a
+  model between GPU and processor is not implemented.
+- **Not with it yet:** `/filectx`, `/fastctx` and prompt states saved to
+  disk (they say so, or are read again), and reading a long prompt a layer
+  at a time: on the GPU a prompt is read token by token.
+
+How it is known to be right (`tests/test_gpu.py`, run here on the laptop's
+built-in Intel graphics through Vulkan): each weight format's shader
+against the unpacked weights; a whole small model in the Qwen3.5 layout
+against a float64 reading of the same file written independently, 20 tokens
+in a row, worst difference 1.7e-6 of the largest score (the processor path,
+which rounds a layer's input to 8 bits, is 4.7e-2 from the same reference
+on that model, so the GPU is the more exact of the two); a plain Qwen3
+model against the processor; going back to a kept state; and the fallbacks.
+
+**What has not been done: it has never run on a Mac, on a separate graphics
+card, or on a real model file, and no speed has been measured.** The
+35B does not fit in this laptop's memory whole, so only small synthetic
+models have been through it. One known cost: Python issues about 900 GPU
+commands per token for the 35B, about 12 ms on this laptop, which alone
+limits it to roughly 80 tok/s before the GPU does any work.
+
 ### What it does that a server could not
 
 - **Nothing is read twice.** The engine keeps the tokens it has processed.
@@ -931,7 +983,8 @@ Limits, plainly:
 
 ### What it does not do
 
-GPUs. Architectures other than the ones listed above: Gemma 3n and 4,
+Splitting a model between a GPU and the processor, and GPUs for anything
+outside "Running on a GPU". Architectures other than the ones listed above: Gemma 3n and 4,
 DeepSeek V4, Kimi K3, GLM-5.3-Flash, Nemotron, LFM2, MiniMax M3, Inkling,
 Muse, flint. DeepSeek-R1 full-size files converted in the old layout.
 Formats outside the ones listed.
@@ -1351,7 +1404,7 @@ What an agentic CLI is expected to have, and where it stands here:
 | inference engine | revo's own, in-process, CPU; no other engine |
 
 Not here: MCP prompts and resources (tools only), the HTTP/SSE MCP
-transport, GPU inference, vision, and speculative decoding.
+transport, vision, and speculative decoding.
 
 ---
 
