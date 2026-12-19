@@ -28,7 +28,7 @@ All measured with revo's own engine on one machine. Speeds are the figure
 | Processor | Intel Core i5-12450H (12th gen): 4 performance + 4 efficiency cores, 12 threads, 2.0 GHz nominal |
 | Memory | 16 GB LPDDR4X-4267, soldered (8 x 2 GB) |
 | Drive | WD Blue SN5000 500 GB, NVMe |
-| Graphics | Intel UHD (integrated); not used, everything runs on the processor |
+| Graphics | Intel UHD (integrated), not used (GPU inference is not implemented yet: revo detects a GPU and plans for it, but the engine runs on the processor only) |
 | System | Windows 11 (build 26300), "Balanced" power plan |
 | Built with | gcc 13.2 (MinGW-w64), `-O3 -march=haswell` (AVX2 kernels), Python 3.11 |
 
