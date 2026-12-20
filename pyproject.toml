@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "A local Qwen LLM in your terminal, tuned to the machine it runs on"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { text = "Apache-2.0" }
 keywords = ["llm", "qwen", "moe", "gguf", "local", "cli", "agent"]
 classifiers = [
     "Environment :: Console",

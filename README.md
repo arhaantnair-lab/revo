@@ -1437,4 +1437,4 @@ revo/
 
 ## Licence
 
-MIT. Models carry their own licences (Qwen3 is Apache 2.0).
+Apache License 2.0: see [LICENSE](LICENSE). Models carry their own licences (Qwen3 is Apache 2.0).
