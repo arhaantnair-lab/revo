@@ -60,32 +60,21 @@ def resident_gb() -> float:
 
 
 def ram_budget_gb(params_b: float, ram_gb: float) -> float:
-    """How much RAM a model of this size is allowed on a machine of this size.
+    """How much RAM a model is allowed on a machine of this size.
 
-    The owner's rule: a 30B-class model gets 12 GB (its whole file, so
-    nothing is read from the SSD while it runs), an 80B-class model gets
-    12 GB on a 16 GB machine and 20 GB on a bigger one. Returns 0 when the
-    machine is large enough that no limit is needed.
+    The owner's rule: the limit follows the machine. Above 20 GB of RAM it
+    is all of it but 2 GB (a 32 GB laptop: 30, a 64 GB one: 62), whatever
+    the model. On a machine of up to 20 GB, where 2 GB is not enough for
+    everything else, a 30B or larger model gets 12 GB and a smaller one up
+    to 8, never more than the RAM less 4.
 
-    A file smaller than its budget runs entirely from RAM, at full speed. A
-    bigger file still runs, reading the rest from the SSD, and is slow for
-    it -- so the budget is also what the hub uses to pick a file.
+    A file smaller than its limit runs entirely from RAM, at full speed. A
+    bigger file still runs, reading the rest from the SSD, and is slower
+    for it. The caller also never takes more than is free at the moment.
     """
     if params_b <= 0 or ram_gb <= 0:
         return 0.0
-    if params_b < 20:
-        want = min(8.0, max(2.0, params_b * 0.45))
-    elif params_b < 45:
-        want = 12.0                              # the 30B class: all of it in RAM
-    elif params_b < 150:
-        want = 12.0 if ram_gb <= 20 else 20.0    # the 80B class
-    else:
-        # the 150B+ class: far bigger than any desktop's RAM, so it always
-        # gets a limit -- 20 GB on a small machine, 60% of a bigger one
-        # (a 64 GB machine: 38 GB), leaving the rest for everything else
-        want = 20.0 if ram_gb <= 40 else round(ram_gb * 0.6, 1)
-    if ram_gb >= 48 and params_b < 150:
-        return 0.0                               # plenty: no limit
-    # never promise more than the machine can give without swapping
-    ceiling = max(2.0, ram_gb - 4.0)
-    return round(min(want, ceiling), 1)
+    if ram_gb > 20:
+        return round(ram_gb - 2.0, 1)
+    want = min(8.0, max(2.0, params_b * 0.45)) if params_b < 20 else 12.0
+    return round(min(want, max(2.0, ram_gb - 4.0)), 1)

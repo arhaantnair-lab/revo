@@ -2653,8 +2653,8 @@ def test_ram_budget_follows_the_owners_rule():
     from revo.native.ramcap import ram_budget_gb as b
     assert b(30, 16) == 12.0                 # a 30B gets 12 GB: the whole file
     assert b(80, 16) == 12.0                 # an 80B gets 12 on a 16 GB machine
-    assert b(80, 32) == 20.0                 # and 20 on a bigger one
-    assert b(80, 64) == 0.0 and b(30, 64) == 0.0     # plenty of RAM: no limit
+    assert b(80, 32) == 30.0 and b(30, 32) == 30.0   # a bigger machine: all but 2 GB
+    assert b(80, 64) == 62.0 and b(4, 24) == 22.0
     assert b(30, 8) == 4.0                   # never more than the machine can give
     assert b(0, 16) == 0.0 and b(30, 0) == 0.0
 

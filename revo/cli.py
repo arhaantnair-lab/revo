@@ -231,7 +231,8 @@ async def _build_engine(cfg: Config, args, *, need_model: bool = True):
             from .native.ramcap import fits_in_ram, limit_ram, ram_budget_gb
             if cap == 0:
                 # no number given: the budget for a model this size on a
-                # machine this size (30B -> 8 GB; 80B -> 12 or 20 GB)
+                # machine this size (all but 2 GB of a machine over 20 GB;
+                # 12 GB on a 16 GB laptop)
                 budget = ram_budget_gb(plan.model.params_b, hw.ram_mb / 1024)
                 # A budget is a ceiling, not a claim: taking memory other
                 # programs are using pushes them into the page file and stalls
@@ -2071,8 +2072,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "rest of the model is read from the SSD as "
                              "needed, which is slower (a mixture of experts "
                              "holding half its experts ran at about 0.6 of "
-                             "its RAM speed). Default: a budget by model "
-                             "size (30B: 12, 80B: 12 or 20); -1 for no limit")
+                             "its RAM speed). Default: all of the machine's "
+                             "RAM but 2 GB (32 GB: 30), or 12 on a machine "
+                             "of up to 20 GB; -1 for no limit")
         sp.add_argument("--device", choices=["auto", "cpu", "gpu"], default="",
                         help="where the model is computed. auto (the default): "
                              "the graphics processor when there is one and the "

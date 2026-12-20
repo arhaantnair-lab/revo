@@ -520,16 +520,15 @@ from the SSD when a token needs it. There are two ways the limit is kept:
   in their portable form here, and untested.
 
 When no `--ram` is given revo applies a budget by model size, and only when
-the file is larger than it: **a 30B gets 12 GB (its whole file); an 80B gets 12 GB on a machine
-with up to 20 GB of RAM and 20 GB on a larger one; from 48 GB of RAM those
-have no limit. A model of 150B or more (GLM-5.2) always has one: 20 GB up to
-40 GB of RAM, 60% of RAM above that -- 38 GB on a 64 GB machine, leaving the
-rest free.** `--ram N` sets another figure, `--ram -1` turns the budget off.
+the file is larger than it: **the limit follows the machine. Above 20 GB of RAM it is all of it but
+2 GB (30 on a 32 GB laptop, 62 on a 64 GB one), whatever the model. On a
+machine of up to 20 GB a 30B or larger model gets 12 GB. Either way it never
+takes more than is free when it starts.** `--ram N` sets another figure, `--ram -1` turns the budget off.
 
 **GLM-5.2 on a 64 GB machine, in numbers.** The parts every token uses
 (attention, embeddings, shared experts) are roughly 10-20 GB in the smallest
-file and stay in memory. What is left of the 38 GB budget becomes expert
-slots: at about 10 MB an expert and 75 expert layers, roughly 25-35 slots a
+file and stay in memory. What is left of the 62 GB limit becomes expert
+slots: at about 10 MB an expert and 75 expert layers, roughly 55-70 slots a
 layer out of 256. A token needs 8 per layer, 600 in all, about 6 GB of
 weights; the ones not in a slot come off the disk. That makes it run inside
 the budget, and it makes it slow: expect well under 1 token a second, set by
@@ -917,8 +916,8 @@ What each system gets:
 | RAM limit | process ceiling + expert slots | expert slots | expert slots |
 
 - **A bigger machine is not held to the laptop's budget.** The "30B gets
-  12 GB" rule exists so a 16 GB machine stays usable. A file that is under
-  60% of the RAM and leaves 3 GB free is now simply loaded: on a 32 GB
+  12 GB" rule exists so a 16 GB machine stays usable. Above 20 GB of RAM
+  the limit is the RAM less 2 GB, so a file under it is simply loaded: on a 32 GB
   machine the 12 GB Qwen3.5 file runs entirely from memory, with no drive
   reads and no look-ahead. On this laptop those two cost about 6 of a
   token's 59 ms, so the same processor would do about 19 tok/s; a desktop
