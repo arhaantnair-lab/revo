@@ -13,6 +13,16 @@ MAX_READ = 400_000
 BINARY_SNIFF = 8192
 
 
+def _check(ctx, p, text: str):
+    """What the machine found wrong with a file just written (see check.py)."""
+    from .check import note
+    try:
+        root = getattr(ctx, "cwd", None) or getattr(ctx, "root", None) or p.parent
+        return note(p, text, root)
+    except Exception:
+        return "", []
+
+
 def resolve(ctx, path: str, must_exist: bool = False) -> Path:
     """Resolve a path inside the sandbox, refusing escapes."""
     root = Path(ctx.sandbox_root).resolve()
@@ -135,10 +145,13 @@ def write_file(ctx, path: str, content: str) -> ToolResult:
     meta = {"path": str(p), "existed": existed, "old_size": old_len}
     if existed and before and before != content:
         meta["diff"] = unified_diff(before, content, name)
+    said, problems = _check(ctx, p, content)
+    if problems:
+        meta["check"] = problems
     return ToolResult(
         content=f"{verb} {name} ({len(content)} bytes, "
-                f"{content.count(chr(10))+1} lines)",
-        display=f"{verb} {name}",
+                f"{content.count(chr(10))+1} lines)" + said,
+        display=f"{verb} {name}" + (f" ({len(problems)} problem(s) found)" if problems else ""),
         meta=meta)
 
 
@@ -174,14 +187,16 @@ def edit_file(ctx, path: str, old_text: str, new_text: str,
     idx = src.find(old_text)
     line_no = src[:idx].count("\n") + 1
     name = rel(ctx, p)
+    said, problems = _check(ctx, p, out)
     return ToolResult(
         content=f"edited {name} at line {line_no} "
                 f"({n if replace_all else 1} replacement(s), "
-                f"{len(src)} -> {len(out)} bytes)",
-        display=f"edited {name}:{line_no}",
+                f"{len(src)} -> {len(out)} bytes)" + said,
+        display=f"edited {name}:{line_no}" + (f" ({len(problems)} problem(s) found)" if problems else ""),
         meta={"path": str(p), "line": line_no,
               "count": n if replace_all else 1,
-              "diff": unified_diff(src, out, name)})
+              "diff": unified_diff(src, out, name),
+              **({"check": problems} if problems else {})})
 
 
 @REGISTRY.tool(

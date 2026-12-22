@@ -34,14 +34,14 @@ from .tokenizer import Tokenizer
 
 SUPPORTED_ARCH = ("qwen3", "qwen2", "qwen3moe", "gpt-oss", "llama", "qwen3next",
                   "qwen35", "qwen35moe", "granite", "glm-dsa", "deepseek2",
-                  "glm4moe", "seed_oss", "mistral3", "gemma3", "phi3",
+                  "glm4moe", "seed_oss", "mistral3", "gemma3", "phi3", "muse-glimmer",
                   "llama4", "mistral4", "qwen4exp")
 # latent attention can stretch its position encoding one way only
 _MLA_ROPE = (None, "", "none", "yarn")
 FLOAT_TYPES = (0, 1, 30)             # F32, F16, BF16: multiplied unrounded
 # families whose "post_attention_norm" really comes after attention; in the
 # others that name is the norm before the feed-forward
-_POST_NORM = ("gemma3",)
+_POST_NORM = ("gemma3", "muse-glimmer")
 CHUNK = 64            # tokens per forward step when reading a prompt
 BATCH = 512           # the same, for models read a layer at a time (_prompt_batch)
 BATCH_MIN = 16        # shorter prompts go token by token
@@ -569,6 +569,8 @@ class FastModel:
             parts = (list(_REC_MATS35 if split_ba else _REC_MATS) if recurrent
                      else list(_MLA_MATS) if self.mla
                      else ["attn_q", "attn_k", "attn_v", "attn_output"])
+            if g.arch == "muse-glimmer":
+                parts.append("attn_gate")          # gates what attention puts out
             if not moe_at[L]:
                 parts += ["ffn_gate", "ffn_up", "ffn_down"]
             if g.has(p + "ffn_gate_shexp.weight"):
@@ -668,13 +670,26 @@ class FastModel:
         self.mapped_bytes = g.total_bytes if hasattr(g, "total_bytes") else 0
 
         self.gpt_oss = g.arch == "gpt-oss"
-        self.rope_pairs = g.arch in ("llama", "granite", "mistral3", "llama4") or self.mla
-        self.gemma = g.arch in _POST_NORM
+        self.rope_pairs = g.arch in ("llama", "granite", "mistral3", "llama4",
+                                     "muse-glimmer") or self.mla
+        self.gemma = g.arch == "gemma3"
+        # Muse Glimmer (Meta): Gemma's shape (norms after each half, windowed
+        # layers, capped scores) with SiLU, a gate on attention's output, the
+        # embedding normed instead of scaled, and its own list of which
+        # layers are windowed
+        self.glimmer = g.arch == "muse-glimmer"
+        self.softcap = float(g.kv("final_logit_softcapping", 0) or 0) if self.glimmer else 0.0
+        self.swa_pattern = [bool(x) for x in (g.kv("attention.sliding_window_pattern", []) or [])] \
+            if self.glimmer else []
+        if self.glimmer and float(g.kv("rope.freq_base_swa", 0) or 0) not in (0.0, float(c.rope_base)):
+            raise Unsupported("this file gives its windowed layers a rotation base of their own")
         # Granite scales four things: the embeddings, each residual branch,
         # the attention scores and the final logits
         self.granite = g.arch == "granite"
         self.embd_scale = float(g.kv("embedding_scale", 0) or 0) if self.granite else 0.0
         self.logit_scale = float(g.kv("logit_scale", 0) or 0) if self.granite else 0.0
+        if self.glimmer and float(g.kv("logit_scale", 0) or 0):
+            self.logit_scale = 1.0 / float(g.kv("logit_scale"))     # it multiplies; Granite divides
         self.resid_scale = float(g.kv("residual_scale", 0) or 0) if self.granite else 0.0
         self.attn_scale = float(g.kv("attention.scale", 0) or 0) if self.granite else 0.0
         self.window = int(g.kv("attention.sliding_window", 0) or 0)
@@ -740,7 +755,7 @@ class FastModel:
                    or any(nm.endswith("ffn_gate_shexp") for nm in self._mat)
                    or any(e is not None and e.probs_b is not None for e in self._exp))
         self._any = (self.gpt_oss or self.rec or self.granite or self.mla or special
-                     or self.gemma or bool(self.temp_beta) or self.llama4
+                     or self.gemma or self.glimmer or bool(self.temp_beta) or self.llama4
                      or any(m.dense is not None for m in
                             list(self._mat.values()) + [self.out])
                      or any(e is not None and e.dense for e in self._exp)
@@ -1105,16 +1120,22 @@ class FastModel:
 
     def _no_rope(self, L: int) -> bool:
         """Whether layer L of a Llama 4 model has no position rotation."""
+        if self.glimmer:                  # only its windowed layers are rotated
+            return not self._windowed(L)
         return self.llama4 and (L + 1) % 4 == 0
 
     def _own_tables(self, L: int):
         """The rotation tables of a layer that does not use the model's."""
+        if self.glimmer:
+            return (self._cos_l, self._sin_l) if self._no_rope(L) else None
         if self._windowed(L) or self._no_rope(L):
             return self._cos_l, self._sin_l
         return None
 
     def _windowed(self, L: int) -> bool:
         """Whether layer L of a Gemma model sees only its window."""
+        if self.glimmer:
+            return L < len(self.swa_pattern) and self.swa_pattern[L]
         return self.gemma and L % 6 < 5
 
     def _make_tables(self) -> None:
@@ -1127,7 +1148,7 @@ class FastModel:
         if self.gemma:
             cs = _rope_tables(g, c, self.n_ctx, self.n_rot, base=10000.0)
             self._cos_l, self._sin_l = (np.ascontiguousarray(a) for a in cs)
-        if self.llama4:                   # "no rotation": turn by nothing
+        if self.llama4 or self.glimmer:   # "no rotation": turn by nothing
             self._cos_l = np.ones_like(self._cos)
             self._sin_l = np.zeros_like(self._sin)
 
@@ -1420,6 +1441,11 @@ class FastModel:
             own = self._own_tables(L)
             if own:
                 ly.cos, ly.sin = own[0].ctypes.data, own[1].ctypes.data
+            if self.glimmer:
+                ag = self._mat[p + "attn_gate"]
+                if ag.rows != c.n_head * c.head_dim or ag.cols != c.hidden:
+                    raise Unsupported(f"{p}attn_gate has an unexpected shape")
+                ly.tag, ly.ag, ly.post_eps = ag.ctype, ag.cptr, 1e-8
             for field in ("post_attn", "post_ffn"):
                 a = self._norm.get(p + field)
                 if a is not None:
@@ -1554,6 +1580,8 @@ class FastModel:
         h = np.ascontiguousarray(h, dtype=np.float32)
         if self.embd_scale:
             h = h * np.float32(self.embd_scale)
+        if self.glimmer:                  # the embedding is normed, not scaled
+            h = h / np.sqrt(np.mean(h * h, dtype=np.float32) + np.float32(self.cfg.rms_eps))
         logits = (np.empty((1, self.out.rows), dtype=np.float32)
                   if want_logits else None)
         used = ctypes.c_int32(0)
@@ -1594,6 +1622,9 @@ class FastModel:
         self.tokens_run += 1
         if logits is not None and self.logit_scale:
             logits /= np.float32(self.logit_scale)
+        if logits is not None and self.softcap:
+            np.tanh(logits / np.float32(self.softcap), out=logits)
+            logits *= np.float32(self.softcap)
         return logits
 
     def _ple_which(self, token: int) -> list[int]:

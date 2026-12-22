@@ -624,7 +624,7 @@ class GpuDecoder:
             raise GpuUnavailable("the model is bigger than its RAM limit, and the GPU "
                                  "path needs all of it in memory")
         for flag, what in (("mla", "latent attention"), ("hc", "Qwen4's streams"),
-                           ("gpt_oss", "gpt-oss"), ("gemma", "Gemma"),
+                           ("gpt_oss", "gpt-oss"), ("gemma", "Gemma"), ("glimmer", "Muse Glimmer"),
                            ("llama4", "Llama 4"), ("sigmoid_gate", "sigmoid gating"),
                            ("granite", "Granite's scales")):
             if g(flag):

@@ -65,7 +65,8 @@ class RcLayer(ctypes.Structure):
                 ("han", _P), ("hfn", _P),
                 ("tpk", ctypes.c_int32), ("tpv", ctypes.c_int32),
                 ("pk", _P), ("pv", _P), ("pnk", _P), ("pnq", _P), ("pnc", _P),
-                ("pconv", _P), ("phist", _P)]
+                ("pconv", _P), ("phist", _P),
+                ("ag", _P), ("tag", ctypes.c_int32), ("post_eps", ctypes.c_float)]
 
 
 class RcModel(ctypes.Structure):

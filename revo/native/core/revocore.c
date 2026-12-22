@@ -2351,6 +2351,12 @@ typedef struct {
     const float *pnk, *pnq, *pnc;   /* [streams * n_embd] each */
     const float *pconv;             /* [streams * n_embd, ple_k] */
     float *phist;                   /* [(ple_k - 1) * ple_dil, streams * n_embd], oldest first */
+    /* Muse Glimmer: what attention puts out is multiplied by a sigmoid of
+     * this matrix times the layer's input ([n_head * hd, n_embd]), and its
+     * two "post" norms use a small epsilon of their own (0 = the model's) */
+    const uint8_t *ag;
+    int32_t tag;
+    float post_eps;
 } rc_layer;
 
 typedef struct {
@@ -3770,9 +3776,14 @@ RC_API int rc_decode_any(const rc_model *m, float *h, int64_t pos, float *logits
         if (rc) break;
         if (m->q_gate)
             for (int j = 0; j < A; j++) att[j] *= 1.0f / (1.0f + fexpf(-wk[j]));
+        if (ly->ag) {                    /* q is free by now: the gate goes there */
+            rc = gemv_any(ly->tag, ly->ag, A, E, x, NULL, q, &qv);
+            if (rc) break;
+            for (int j = 0; j < A; j++) att[j] *= 1.0f / (1.0f + fexpf(-q[j]));
+        }
         rc = gemv_any(ly->to, ly->o, E, A, att, ly->bo, ao, &qv);
         if (rc) break;
-        if (ly->post_attn) rms_norm(ao, ly->post_attn, E, m->eps, ao);
+        if (ly->post_attn) rms_norm(ao, ly->post_attn, E, ly->post_eps > 0 ? ly->post_eps : m->eps, ao);
         if (HC) hc_add(m, h, ao, inj); else
         for (int j = 0; j < E; j++) h[j] += rsc * ao[j];
 
@@ -3958,7 +3969,7 @@ shexp:
                 for (int j = 0; j < E; j++) tmp[j] += gsh * ao[j];
             }
         }
-        if (ly->post_ffn) rms_norm(tmp, ly->post_ffn, E, m->eps, tmp);
+        if (ly->post_ffn) rms_norm(tmp, ly->post_ffn, E, ly->post_eps > 0 ? ly->post_eps : m->eps, tmp);
         if (HC) hc_add(m, h, tmp, inj); else
         for (int j = 0; j < E; j++) h[j] += rsc * tmp[j];
         PROF(7);

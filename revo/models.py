@@ -22,7 +22,7 @@ from .hw import HW, CUDA, METAL, VULKAN, SYCL, ROCM, CPU
 RUNNABLE_ARCH = ("qwen3", "qwen2", "qwen3moe", "gpt-oss", "llama", "qwen3next",
                  "qwen35", "qwen35moe", "granite", "glm-dsa", "deepseek2",
                  "glm4moe", "seed_oss", "mistral3", "gemma3", "phi3",
-                 "llama4", "mistral4", "qwen4exp")
+                 "llama4", "mistral4", "qwen4exp", "muse-glimmer")
 # Families whose files use an architecture the engine does not have yet, even
 # though the registry files them under a runnable one. (Qwen3.8 Flash-Next
 # is built like Qwen4 but has not been checked against its header.)

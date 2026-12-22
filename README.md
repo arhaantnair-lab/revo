@@ -724,6 +724,34 @@ actually on battery with the new settings (the laptop was plugged in when
 this was finished), and the limit being applied by a real overheating pause
 rather than by hand.
 
+### Muse Glimmer 1.5, and catching invented code
+
+**Muse Glimmer 1.5** (Meta, 30B, dense, released 18 December 2026) is an
+architecture the engine now has: Gemma's shape with SiLU, a sigmoid gate on
+what attention puts out, the embedding normed instead of scaled, rotation
+in its windowed layers only, and scores scaled and capped.
+`revo pull unsloth/Muse-Glimmer-1.5-30B-GGUF` fetches it.
+`tests/test_glimmer.py` builds a small model in that layout and checks every
+token against a float64 reading written from the published description:
+worst difference 9e-5 of the largest score. **No real Muse Glimmer file has
+been run**, so the real file is unproven and no speed is measured. It is a
+dense model: every token reads all of its weights, about 11 GB in the
+smallest file, so `revo plan` predicts about 3 tok/s on the 16 GB laptop
+above, not the 17 the mixture-of-experts Qwen reaches. Its draft head
+(`dflash`, which proposes 16 tokens at a time for the model to confirm) is
+the way to more, and is not implemented. **Mistral 5 Nano** (NemoChonk
+95B-A7B) is not implemented: its smallest file is 27 GB.
+
+**Checking what the model writes.** After every `write_file` or `edit_file`
+of a code file, revo checks it and puts the result in what the model reads
+back (`revo/tools/check.py`): the syntax of Python, JSON, TOML and (with
+node installed) JavaScript, and for Python every import: a module that is
+neither installed nor a file in the project is reported as not found. A
+model that invents a package or leaves a bracket open is told so at once
+and fixes it, instead of reporting the file as done. It checks that code is
+well-formed and its imports exist, not that it does what was asked.
+`REVO_CHECK=0` turns it off.
+
 ### Running on a GPU
 
 `revo/native/gpu.py` computes a token on the graphics processor instead of
