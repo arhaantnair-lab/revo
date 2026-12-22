@@ -59,7 +59,9 @@ class Config:
     device: str = "auto"             # auto, cpu or gpu: where the model is computed
     battery_full_speed: bool = True  # on battery, run the processor as on mains
     hold_back_pct: int = 90          # after a pause for heat, limit it to this; 100 = no limit
-    draft: bool = True               # use a model's draft head when it has one beside it
+    draft: bool = True               # guess tokens ahead for the model to check (never changes the reply)
+    draft_model: str = ""            # a small model with the same tokenizer that drafts: a path or a name
+    draft_threads: int = 0           # threads its passes use; 0 = as many as the model
     draft_ahead: int = 0             # tokens guessed per pass; 0 = found while running
     ctx: int = 0                     # 0 = autopick
     threads: int = 0

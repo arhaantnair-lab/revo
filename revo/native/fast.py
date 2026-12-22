@@ -944,6 +944,7 @@ class FastModel:
         self._drafter = None              # see revo.native.draft
         self._multi = None                # tokens decoded ahead, not yet taken
         self._alt: list[tuple] = []       # spare copies of the running state
+        self._multi_ok = None             # can the core take several tokens in a pass
         self._hout = None
 
     def _load_nemo_layer(self, L: int, p: str, moe: bool) -> None:
@@ -1516,7 +1517,7 @@ class FastModel:
         self._multi = None
         if self._drafter is not None:
             self._drafter.reset()
-            self._drafter.filled = -1     # it saw none of these tokens
+            self._drafter.unseen()        # it saw none of these tokens
         if self.rec:
             self._snaps = {}
             self.snapshot()
@@ -1841,6 +1842,9 @@ class FastModel:
                 break
             if rc != 0:
                 raise RuntimeError(f"rc_prompt_any failed: {rc}")
+            if self._drafter is not None:
+                for i, t in enumerate(part):
+                    self._drafter.advance(int(t), self.pos + i, None)
             self.pos += len(part)
             self.experts_run += used.value
             self.tokens_run += len(part)
@@ -1849,13 +1853,33 @@ class FastModel:
                 on_progress(done, total)
         return done
 
-    def _decode_one(self, token: int, want_logits: bool = True):
+    def _embed_one(self, token: int) -> np.ndarray:
+        """What the first layer is given for a token."""
         h = self.embd.rows_as_float(np.asarray([token], dtype=np.int64))[0]
         h = np.ascontiguousarray(h, dtype=np.float32)
         if self.embd_scale:
             h = h * np.float32(self.embd_scale)
         if self.glimmer:                  # the embedding is normed, not scaled
             h = h / np.sqrt(np.mean(h * h, dtype=np.float32) + np.float32(self.cfg.rms_eps))
+        return h
+
+    def _set_position_scales(self) -> None:
+        """What the core is told that depends on the position alone."""
+        if self.temp_beta and self.temp_floor:
+            base = self.attn_scale or 1.0 / math.sqrt(
+                self.hk_mla if self.mla else self.cfg.head_dim)
+            self._c.attn_scale = base * (1.0 + self.temp_beta * math.log(
+                1 + self.pos // self.temp_floor))
+        if self.llama4:
+            f = 1.0 + 0.1 * math.log1p((self.pos + 1) // self.temp_len)
+            if f != self._q_mul:
+                self._q_mul = f
+                for L in range(self.cfg.n_layer):
+                    if self._no_rope(L):
+                        self._c_keep[0][L].q_mul = f
+
+    def _decode_one(self, token: int, want_logits: bool = True):
+        h = self._embed_one(token)
         logits = (np.empty((1, self.out.rows), dtype=np.float32)
                   if want_logits else None)
         used = ctypes.c_int32(0)
@@ -1875,18 +1899,7 @@ class FastModel:
                 self._ple_emb[:] = self.ple_rows.get(self._ple_which(int(token))).reshape(-1)
                 self._ple_prev = ([int(token)] + self._ple_prev)[:self.ple["n"] - 1]
         fn = self.lib.rc_decode_any if self._any else self.lib.rc_decode
-        if self.temp_beta and self.temp_floor:
-            base = self.attn_scale or 1.0 / math.sqrt(
-                self.hk_mla if self.mla else self.cfg.head_dim)
-            self._c.attn_scale = base * (1.0 + self.temp_beta * math.log(
-                1 + self.pos // self.temp_floor))
-        if self.llama4:
-            f = 1.0 + 0.1 * math.log1p((self.pos + 1) // self.temp_len)
-            if f != self._q_mul:
-                self._q_mul = f
-                for L in range(self.cfg.n_layer):
-                    if self._no_rope(L):
-                        self._c_keep[0][L].q_mul = f
+        self._set_position_scales()
         rc = fn(ctypes.byref(self._c), h.ctypes.data, self.pos,
                 logits.ctypes.data if want_logits else None,
                 ctypes.byref(used))
@@ -2111,12 +2124,30 @@ class FastModel:
         self.pos = start + n
 
     # -- several tokens in one pass (see revo.native.draft) ------------------
+    def can_multi(self) -> bool:
+        """Whether this model has a pass over several tokens at all: every
+        architecture the core decodes on the processor, bar the ones with
+        several streams (Qwen4). REVO_MULTI=0 says no."""
+        if self._c is None or self._gpu is not None:
+            return False
+        if self._multi_ok is None:
+            self._multi_ok = bool(
+                os.environ.get("REVO_MULTI", "1") != "0"
+                and (self.nemo or self.lib.rc_decode_k_ok(ctypes.byref(self._c))))
+        return self._multi_ok
+
     def multi_max(self) -> int:
         """How many tokens one pass can take, the later ones to be accepted
         or taken back one by one. 1: this model has no such pass."""
-        if not self.nemo or self._c is None or self._gpu is not None:
+        if not self.can_multi():
             return 1
-        return 8
+        n = 8
+        # what the core is told per position must hold for the whole pass
+        if self.temp_beta and self.temp_floor:
+            n = min(n, self.temp_floor - self.pos % self.temp_floor)
+        if self.llama4:
+            n = min(n, self.temp_len - (self.pos + 1) % self.temp_len)
+        return max(1, n)
 
     def multi_pending(self) -> int:
         mp = self._multi
@@ -2154,6 +2185,8 @@ class FastModel:
         if self.rec:
             while len(self._alt) < K - 1:
                 self._alt.append((np.zeros_like(self.rconv), np.zeros_like(self.rS)))
+        if not self.nemo:
+            return self._decode_multi_any([int(t) for t in tokens])
         h = np.ascontiguousarray(self.embd.rows_as_float(
             np.asarray([int(t) for t in tokens], dtype=np.int64)), dtype=np.float32)
         logits = np.empty((K, self.out.rows), dtype=np.float32)
@@ -2174,7 +2207,40 @@ class FastModel:
         self.experts_run += used.value // K
         self.tokens_run += 1
         self._multi = {"tokens": [int(t) for t in tokens], "hout": hout, "done": 0,
-                       "used": used.value // K}
+                       "used": [used.value // K] * K}
+        return logits
+
+    def _decode_multi_any(self, tokens: list[int]) -> np.ndarray:
+        """decode_multi for the models rc_decode_any (or rc_decode) runs:
+        what _decode_one does around the core, for each token."""
+        K = len(tokens)
+        h = np.ascontiguousarray(np.stack([self._embed_one(t) for t in tokens]),
+                                 dtype=np.float32)
+        logits = np.empty((K, self.out.rows), dtype=np.float32)
+        used = (ctypes.c_int32 * K)()
+        VP = ctypes.c_void_p
+        sets = [(self.rconv, self.rS)] + self._alt[:K - 1] if self.rec else []
+        cset = (VP * K)(*[a[0].ctypes.data for a in sets]) if sets else None
+        sset = (VP * K)(*[a[1].ctypes.data for a in sets]) if sets else None
+        self._set_position_scales()
+        rc = self.lib.rc_decode_k(ctypes.byref(self._c), K, h.ctypes.data, self.pos,
+                                  logits.ctypes.data, sset, cset, used)
+        if rc != 0:
+            raise RuntimeError(f"rc_decode_k failed: {rc}")
+        if self.logit_scale:
+            logits /= np.float32(self.logit_scale)
+        if self.softcap:
+            for j in range(K):            # row by row, as one token's scores are
+                row = logits[j:j + 1]
+                np.tanh(row / np.float32(self.softcap), out=row)
+                row *= np.float32(self.softcap)
+        if self._drafter is not None:
+            self._drafter.advance(int(tokens[0]), self.pos, None)
+        self.pos += 1
+        self.experts_run += used[0]
+        self.tokens_run += 1
+        self._multi = {"tokens": list(tokens), "hout": [None] * K, "done": 0,
+                       "used": list(used)}
         return logits
 
     def multi_accept(self) -> None:
@@ -2190,33 +2256,51 @@ class FastModel:
         if self._drafter is not None:
             self._drafter.advance(mp["tokens"][j], self.pos, mp["hout"][j])
         self.pos += 1
-        self.experts_run += mp["used"]
+        self.experts_run += mp["used"][j]
         self.tokens_run += 1
         mp["done"] = j
         if j + 1 >= len(mp["tokens"]):
             self._multi = None
 
-    def make_drafter(self, path=None):
-        """A drafter for this model, attached to it, or None when it has
-        none (no draft head beside the file, or one that cannot be used:
-        the reason is left in self.draft_note)."""
+    def make_drafter(self, path=None, draft_model=None, lookup: bool = True,
+                     threads: int = 0):
+        """The drafter for this model, attached to it, or None when it can
+        have none (self.draft_note says why). Up to two take turns, the one
+        that costs nothing first:
+          lookup        what followed the same tokens earlier in the conversation
+          a draft model draft_model: a small model with the same tokenizer
+          or a draft head   the one beside the model's file (path names one)
+        self.draft_notes lists what was left out and why."""
         from . import draft
         self.draft_note = ""
+        self.draft_notes = []
         if self._drafter is not None:
             return self._drafter
-        if self.multi_max() < 2:
+        if not self.can_multi():
             self.draft_note = ("this model has no pass that takes several tokens"
                                if self._gpu is None else "the model is running on the GPU")
             return None
-        path = path or draft.find_draft_file(self.file.paths[0])
-        if path is None:
-            self.draft_note = "no draft head beside the model"
+        parts: list = []
+        if lookup:
+            parts.append(draft.LookupDrafter(self))
+        if draft_model:
+            try:
+                parts.append(draft.ModelDrafter(self, draft_model, threads=threads))
+            except (Unsupported, OSError, KeyError, ValueError, MemoryError) as e:
+                self.draft_notes.append(f"the draft model cannot be used: {e}")
+        if len(parts) < 2 and (path or self.file.arch in draft.DRAFT_ARCHS):
+            path = path or draft.find_draft_file(self.file.paths[0])
+            if path is None:
+                self.draft_notes.append("no draft head beside the model")
+            else:
+                try:
+                    parts.append(draft.MtpDrafter(self, path))
+                except (Unsupported, OSError, KeyError, ValueError, MemoryError) as e:
+                    self.draft_notes.append(f"the draft head cannot be used: {e}")
+        self.draft_note = "; ".join(self.draft_notes)
+        if not parts:
             return None
-        try:
-            d = draft.MtpDrafter(self, path)
-        except (Unsupported, OSError, KeyError, ValueError, MemoryError) as e:
-            self.draft_note = f"the draft head cannot be used: {e}"
-            return None
+        d = parts[0] if len(parts) == 1 else draft.ChainDrafter(parts)
         self.attach_drafter(d)
         return d
 
@@ -2231,8 +2315,7 @@ class FastModel:
         if self.nemo and self._c is not None:
             self._hout = np.zeros(self.cfg.hidden, np.float32)
             self._c.hout = self._hout.ctypes.data
-        if hasattr(d, "filled"):
-            d.filled = -1                 # what the model holds now, it did not see
+        d.unseen()                        # what the model holds now, it did not see
 
     def close(self) -> None:
         if getattr(self, "_drafter", None) is not None:

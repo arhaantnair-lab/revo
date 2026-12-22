@@ -186,7 +186,7 @@ def test_draft_head_matches_float64(tmp_path, own):
     hs = _hidden(W, tokens)
     m = FastModel(path, n_ctx=64, n_threads=2, device="cpu")
     try:
-        d = m.make_drafter()
+        d = m.make_drafter(lookup=False)
         assert d is not None, m.draft_note
         # the file's own embedding and vocabulary matrix are used only when
         # they are not the model's stored again
@@ -234,7 +234,7 @@ def test_draft_head_follows_the_model_back_and_over_gaps(tmp_path):
     m = FastModel(path, n_ctx=64, n_threads=2, device="cpu")
     try:
         m.forward(tokens[:5])              # read before any drafter is attached
-        d = m.make_drafter()
+        d = m.make_drafter(lookup=False)
         assert d.propose(tokens[5], 2) == []          # it has seen nothing yet
         m.forward([tokens[5]])
         assert d.first == 6 and d.propose(tokens[6], 2)      # from here on it can
@@ -483,7 +483,7 @@ def test_generating_with_the_draft_head_gives_the_same_tokens(tmp_path, monkeypa
         a, b = FastModel(path, **kw), FastModel(path, **kw)
         try:
             truth = _generate(a, prompt, 36, SAMPLING[how])
-            d = b.make_drafter()
+            d = b.make_drafter(lookup=False)        # the head alone
             assert d is not None, b.draft_note
             assert d.on_drive == (where == "drive") and bool(d.xc_slots) == d.on_drive
             assert d.ram_bytes > 0
@@ -592,7 +592,8 @@ def test_the_engine_drafts_by_itself_and_can_be_told_not_to(tmp_path, monkeypatc
         assert "draft_proposed" not in done0.timings and st0["proposed"] == 0
         for ahead in ("1", "3", ""):
             got, done, log, st, on = asyncio.run(reply("1", ahead, seed))
-            assert on and sum("drafting with the model's draft head" in ln for ln in log) == 1
+            assert on and sum("drafting with lookup" in ln and "then the model's draft head" in ln
+                              for ln in log) == 1
             assert got == plain and len(got) == 30
             assert done.usage["completion_tokens"] == 30
             assert done.timings["draft_proposed"] == st["proposed"] > 0
@@ -606,15 +607,19 @@ def test_no_draft_head_no_drafting(tmp_path):
     path, W = T._build(tmp_path, rng)
     m = FastModel(path, n_ctx=64, n_threads=2, device="cpu")
     try:
-        assert m.make_drafter() is None and "no draft head" in m.draft_note
+        assert m.make_drafter(lookup=False) is None and "no draft head" in m.draft_note
         # a draft head for another shape of model is refused, with the reason
         dpath, _ = _build_draft(tmp_path / "draft", rng, W)
         bad = Writer("nemochonk")
         bad.set(block_count=NL + 1, nextn_predict_layers=1, embedding_length=E * 2)
         bad.raw_mat(f"blk.{NL}.nextn.eh_proj.weight", np.zeros((E, 2 * E), np.float32))
         other = bad.write(tmp_path / "draft" / "mtp-other-Q8_0.gguf", V, pre="tekken-num3")
-        assert m.make_drafter(other) is None and "embedding_length" in m.draft_note
-        assert m.make_drafter(dpath) is not None
+        assert m.make_drafter(other, lookup=False) is None and "embedding_length" in m.draft_note
+        assert isinstance(m.make_drafter(dpath, lookup=False), draft.MtpDrafter)
+        # by itself the model looks back in the conversation first, then asks the head
+        m.attach_drafter(None)
+        both = m.make_drafter(dpath)
+        assert both.name == "lookup + draft head" and m.draft_note == ""
     finally:
         m.close()
 

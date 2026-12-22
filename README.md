@@ -768,32 +768,70 @@ Not done for it: the part that picks which earlier tokens to look at (the
 window is held to 2,048 tokens, inside which it is not needed), reading a
 prompt a layer at a time, and the GPU.
 
-**Drafting.** The model is published with a small draft head (one extra
-block that guesses the next tokens from the model's last state). `revo
-pull` fetches its 8-bit file into a `draft` folder beside the model
-(`--no-draft` leaves it), and the engine then uses it by itself: the head
-guesses up to three tokens ahead, the model works through the token it
-chose and the guesses in one pass (`rc_nemo_decode_k`: every matrix is
-applied to all of them while its rows are in the processor's cache), and
-the guesses that are what the model would have chosen anyway cost no pass
-of their own. A wrong guess and everything after it is dropped, and the
-model's own choice at that place is already there. Every token is still
-sampled from the model's own scores, so the reply is the same tokens as
-without drafting, with the same seed; `tests/test_draft.py` checks that,
-that a pass over K tokens gives the bits of K passes, and the draft head
-against a float64 reading of the reference. How many tokens to guess is
-found while running, from the time passes take and how often guesses are
-right (`draft_ahead` in the config or `REVO_DRAFT_AHEAD=1..7` fixes it;
-`draft = false` or `REVO_DRAFT=0` turns drafting off). **Measured only on
-the stand-in, with the laptop holding its processor to about 38%:** a pass
-over 2, 3 and 4 tokens takes 1.6, 2.7 and 3.4 times a pass over one, and a
-guess 0.05-0.1 of one, so in that state guessing one token ahead pays
-only when more than about three guesses in four are right (10% more
-tokens a second at nine in ten) and guessing further does not pay. How
-often the real head is right, and what a pass over several tokens costs on
-a cool machine, are not measured. The drafting loop (`revo/native/draft.py`)
-knows nothing of this architecture; the others do not have a pass over
-several tokens yet and run as before.
+**Drafting.** Something cheap guesses the next few tokens and the model
+checks them: it works through the token it chose and the guesses in one
+pass, and the guesses that are what it would have chosen anyway cost no
+pass of their own. A wrong guess and everything after it is dropped, and
+the model's own choice at that place is already there. Every token is
+still sampled from the model's own scores, so the reply is the same tokens
+as without drafting, with the same seed. Three things can guess, and the
+line printed at start-up says which are in use:
+
+- **What followed the same tokens earlier** (always on, no model): when
+  the last 2-8 tokens have appeared before in the conversation, the tokens
+  that followed them there are the guess. This is what helps when the
+  model repeats text it can see: code it is editing, a file it was shown.
+  It stops guessing from a match length whose guesses keep being wrong.
+  `REVO_DRAFT_LOOKUP=0` turns it off.
+- **A small model** with the same tokenizer: `draft_model` in the config
+  or `REVO_DRAFT_MODEL` (a file, or a name of a model already on the
+  drive; nothing is downloaded for it). The engine refuses one whose
+  vocabulary differs and says why. It runs on the processor between the
+  model's passes, never at the same time (the two share one set of
+  threads; `draft_threads` or `REVO_DRAFT_THREADS` gives its passes
+  fewer). **Tested only on small made-up pairs of models**: no small
+  model that shares a tokenizer with a large one has been on this
+  machine, so what it gains on real models is not measured.
+- **The draft head** Mistral 5 Nano is published with (one extra block
+  that guesses from the model's last state; `revo pull` fetches its 8-bit
+  file into a `draft` folder beside the model, `--no-draft` leaves it).
+
+When two are present, the first is asked first and the other when it has
+nothing. The pass over several tokens exists for every architecture the
+compiled core runs on the processor (`rc_decode_k`; `rc_nemo_decode_k`
+for Mistral 5 Nano) except Qwen4, which has several streams and runs as
+before, as does a model on the GPU. The delta-net layers of Qwen3.5 keep
+one copy of their running state per token of the pass, so a wrong guess
+is undone by going back to a copy (63 MB more for the 35B).
+`tests/test_draft_all.py`, `tests/multi.py` (run for every family
+in `tests/families.py`) and `tests/test_draft.py` check that a pass over 2,
+3 and 4 tokens gives the bits of that many single passes, in scores and
+in everything the model keeps, with experts in memory and read from the
+drive; that a wrong guess at each place is taken back exactly; and that
+replies are the same tokens with drafting on and off, sampled and not.
+How many tokens to guess is found while running, from the time passes
+take and how often guesses are right, and it can settle on none
+(`draft_ahead` or `REVO_DRAFT_AHEAD=1..7` fixes it; `draft = false` or
+`REVO_DRAFT=0` turns drafting off; `REVO_MULTI=0` removes the pass).
+
+**Measured on the Qwen3.5 35B above** (12 GB file under a 6.8 GB limit,
+experts partly from the SSD), with the laptop moving between 30% and 90%
+of its clock during every run (mean 51-62%), so the numbers are of that
+state only: replies were the same tokens with drafting on and off in
+every pair tried, sampled and not. Asked to print a 60-line function
+again with one variable renamed, 95-97% of the guesses were right, and
+the reply came at 6.5, 6.5 and 6.6 tok/s with drafting against 5.7, 5.3,
+5.9 and 5.7 without: about 15% more. In a fourth run the engine timed a
+slow pass early, stopped guessing, and ran at the speed without (5.7).
+The gain is small because a pass over 2, 3 and 4 tokens took 1.7, 2.5
+and 3.5 times a pass over one (at 36% of the clock): the experts, 40% of
+a token, are computed per token whatever is done, and the rest was
+limited by arithmetic, not by memory, in that state. On a question with
+nothing to repeat, 2 guesses were made in 140 tokens and drafting neither
+helped nor cost. For Mistral 5 Nano, on the stand-in with the laptop at
+about 38%: 1.6, 2.7 and 3.4 times, a guess from the head 0.05-0.1 of a
+pass; how often the real head is right is not measured. A cool machine
+is not measured for either.
 
 **Checking what the model writes.** After every `write_file` or `edit_file`
 of a code file, revo checks it and puts the result in what the model reads

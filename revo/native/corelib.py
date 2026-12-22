@@ -351,6 +351,13 @@ def load() -> Optional[ctypes.CDLL]:
     lib.rc_decode_any.restype = i32
     lib.rc_nemo_decode_k.argtypes = [ctypes.POINTER(RcModel), i32, vp, i64, vp, vp, vp, vp, vp]
     lib.rc_nemo_decode_k.restype = i32
+    lib.rc_decode_k.argtypes = [ctypes.POINTER(RcModel), i32, vp, i64, vp, vp, vp, vp]
+    lib.rc_decode_k.restype = i32
+    lib.rc_decode_k_ok.argtypes = [ctypes.POINTER(RcModel)]
+    lib.rc_decode_k_ok.restype = i32
+    lib.rc_gemv_k.argtypes = [i32, vp, i64, i64, i32, vp, vp, vp]
+    lib.rc_gemv_k.restype = i32
+    lib.rc_kshare.argtypes = [i32]; lib.rc_kshare.restype = None
     lib.rc_nemo_draft.argtypes = [ctypes.POINTER(RcModel), vp, vp, i64, i64, vp, vp, vp]
     lib.rc_nemo_draft.restype = i32
     lib.rc_prompt_any.argtypes = [ctypes.POINTER(RcModel), vp, i64, i32, vp]

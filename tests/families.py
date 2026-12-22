@@ -13,6 +13,8 @@ that holds one does.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 
 
@@ -96,6 +98,9 @@ class Writer:
         return path
 
 
+MULTI: dict[str, bool] = {}        # file name -> has a pass over several tokens
+
+
 def compare(model, path, vocab: int, n_tokens: int = 40, seed: int = 1,
             tol: float = 1e-4, **load):
     """Every position's next-token scores: the reference against revo."""
@@ -116,4 +121,7 @@ def compare(model, path, vocab: int, n_tokens: int = 40, seed: int = 1,
     same = (got.argmax(-1) == ref.argmax(-1)).mean()
     assert err < tol, f"scores differ: relative error {err:.4g}, same choice {same:.0%}"
     assert same == 1.0
+    # and its pass over several tokens (drafting) is its passes over one
+    from multi import check_multi
+    MULTI[Path(path).name] = check_multi(path, vocab, **load)
     return err

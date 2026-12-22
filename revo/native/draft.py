@@ -15,10 +15,16 @@ Three parts, kept apart so that each can be replaced:
   Speculator   the loop's bookkeeping, for any model and any drafter
   the model    says whether it can take several tokens in one pass and take
                the later ones back (see "What a model must provide")
-  a Drafter    proposes tokens. MtpDrafter is the draft head some models
-               ship (one extra block run on the model's own final state);
-               another small model with the same tokenizer, or something
-               that copies from the prompt, would be a second Drafter.
+  a Drafter    proposes tokens. Three exist:
+                 LookupDrafter  no model at all: what followed the same few
+                                tokens earlier in the conversation (a model
+                                asked to change a file writes most of it
+                                out again)
+                 ModelDrafter   a second, small model with the same
+                                tokenizer, kept in step with the conversation
+                 MtpDrafter     the draft head some models ship (one extra
+                                block run on the model's own final state)
+               and ChainDrafter asks several in turn, the free one first.
 
 What a model must provide (FastModel does, for the architectures that can):
 
@@ -40,7 +46,10 @@ What a model must provide (FastModel does, for the architectures that can):
   make_drafter(path)        a Drafter for this model, or None
 
 and it tells its drafter what happens to it: advance(token, pos, hidden)
-after every token it takes for good, truncate(n), reset(), resize(n_ctx).
+after every token it takes for good, truncate(n), reset(), resize(n_ctx),
+and unseen() when it comes to hold tokens the drafter was not told of (a
+conversation loaded from a file). Whoever knows the whole conversation can
+say so outright: Speculator.sync(tokens).
 """
 from __future__ import annotations
 
@@ -78,6 +87,48 @@ def ahead(cfg=None) -> int:
     except ValueError:
         n = 0
     return max(0, min(n, MAX_AHEAD))
+
+
+def lookup_enabled() -> bool:
+    """REVO_DRAFT_LOOKUP=0 leaves the lookup drafter out."""
+    return os.environ.get("REVO_DRAFT_LOOKUP", "1").strip().lower() not in (
+        "0", "off", "false", "no")
+
+
+def draft_threads(cfg=None) -> int:
+    """Threads a draft model's passes use: REVO_DRAFT_THREADS, else the
+    config's draft_threads. 0: as many as the model itself."""
+    env = os.environ.get("REVO_DRAFT_THREADS", "").strip()
+    try:
+        return max(0, int(env) if env else int(getattr(cfg, "draft_threads", 0) or 0))
+    except ValueError:
+        return 0
+
+
+def find_draft_model(cfg=None) -> tuple[Optional[Path], str]:
+    """The small model that drafts, when one is asked for: REVO_DRAFT_MODEL,
+    else draft_model in the config. A path to a file, or a model's name,
+    which must be downloaded already (nothing is fetched here). Returns
+    (path, why not)."""
+    want = os.environ.get("REVO_DRAFT_MODEL", "").strip() or \
+        str(getattr(cfg, "draft_model", "") or "").strip()
+    if not want:
+        return None, ""
+    p = Path(want).expanduser()
+    if p.is_file():
+        return p, ""
+    if p.suffix.lower() == ".gguf":
+        return None, f"the draft model {want} is not a file"
+    try:
+        from .. import hub, models
+        spec = models.resolve(want)
+        got = hub.find_local_spec(spec)
+    except Exception as e:
+        return None, f"the draft model {want!r} is not known ({e})"
+    if got is None:
+        return None, (f"the draft model {want} is not downloaded "
+                      f"(revo pull {want})")
+    return got, ""
 
 
 def find_draft_file(model_path: str | Path) -> Optional[Path]:
@@ -134,8 +185,400 @@ class Drafter:
     def resize(self, n_ctx: int) -> None:
         """The model's window is now n_ctx tokens."""
 
+    def unseen(self) -> None:
+        """The model holds tokens this drafter was not told of."""
+
+    def sync(self, tokens: list[int]) -> None:
+        """The model holds exactly these tokens, in this order."""
+
+    def describe(self) -> str:
+        """For the line printed when the model starts."""
+        return self.name
+
     def close(self) -> None:
         pass
+
+
+class _History:
+    """The tokens the model holds, for a drafter that works from them: kept
+    from what the model reports, None while that is not known."""
+
+    def __init__(self):
+        self.h: Optional[list[int]] = []
+
+    def advance(self, token: int, pos: int) -> bool:
+        """True when the token was simply the next one."""
+        h = self.h
+        if h is None:
+            return False
+        if pos == len(h):
+            h.append(int(token))
+            return True
+        if pos < len(h):                  # the model went back without saying
+            del h[pos:]
+            h.append(int(token))
+            return False
+        self.h = None                     # a gap: tokens that were not reported
+        return False
+
+
+class LookupDrafter(Drafter):
+    """Guesses by looking back. If the tokens just written (the last 8, or
+    7, ... down to MIN_MATCH) were written before, in the prompt or in the
+    reply so far, it proposes what followed them then: the longest such run,
+    and the most recent place it occurs. No model, no memory to speak of, and
+    it takes microseconds, so it costs nothing to ask first. It is right most
+    of the time exactly when a model repeats text it can see: a file given
+    back with a change, a quoted error, a name used again.
+
+    It also keeps count of how often each length of match led to a first
+    guess that was right, and stops proposing from lengths that are right
+    less than MIN_RIGHT of the time (trying one again now and then): a wrong
+    guess costs a longer pass. That decides only when it speaks, never what
+    the model says."""
+
+    name = "lookup"
+    MAX_MATCH = 8                     # tokens of context compared, at most
+    MIN_MATCH = 2                     # and at least
+    MAX_PLACES = 48                   # earlier places looked at, newest first
+    MIN_RIGHT = 0.35                  # a match length must be right this often
+    RETRY = 24                        # a silenced length is tried again every so often
+
+    def __init__(self, model=None):
+        self.m = model
+        self.hist = _History()
+        self.idx: dict[tuple[int, int], list[int]] = {}   # (a, b) -> places of b
+        self.right = [0.0] * (self.MAX_MATCH + 1)         # per match length
+        self.seen = [0.0] * (self.MAX_MATCH + 1)
+        self.skipped = [0] * (self.MAX_MATCH + 1)
+        self._last = None                 # (pos, first guess, match length)
+        self.calls = self.drafted = 0
+
+    # -- the index -----------------------------------------------------------
+    def _add(self, i: int) -> None:
+        h = self.hist.h
+        if i >= 1:
+            self.idx.setdefault((h[i - 1], h[i]), []).append(i)
+
+    def _cut(self, n: int) -> None:
+        h = self.hist.h
+        for i in range(len(h) - 1, max(n, 1) - 1, -1):
+            lst = self.idx.get((h[i - 1], h[i]))
+            if lst and lst[-1] == i:
+                lst.pop()
+        del h[n:]
+
+    def _rebuild(self, tokens) -> None:
+        self.hist.h = [int(t) for t in tokens]
+        self.idx = {}
+        for i in range(1, len(self.hist.h)):
+            self._add(i)
+
+    # -- what the model tells it -------------------------------------------
+    def advance(self, token: int, pos: int, hidden) -> None:
+        h = self.hist.h
+        if h is None:
+            return
+        if pos > len(h):
+            self.hist.h = None
+            return
+        if pos < len(h):
+            self._cut(pos)
+        last = self._last
+        if last is not None and pos >= last[0]:
+            if last[0] == pos:            # was the first guess right?
+                n = last[2]
+                self.seen[n] = self.seen[n] * 0.97 + 1.0
+                self.right[n] = self.right[n] * 0.97 + (1.0 if last[1] == int(token) else 0.0)
+            self._last = None
+        h.append(int(token))
+        self._add(len(h) - 1)
+
+    def truncate(self, n: int) -> None:
+        if self.hist.h is not None and n < len(self.hist.h):
+            self._cut(n)
+        self._last = None
+
+    def reset(self) -> None:
+        self.hist.h = []
+        self.idx = {}
+        self._last = None
+
+    def unseen(self) -> None:
+        self.hist.h = None
+        self._last = None
+
+    def sync(self, tokens: list[int]) -> None:
+        h = self.hist.h
+        n = len(tokens)
+        if h is not None and len(h) == n and (n == 0 or (
+                h[-1] == tokens[-1] and h[0] == tokens[0] and h == list(tokens))):
+            return
+        self._rebuild(tokens)
+        self._last = None
+
+    # -- guessing ------------------------------------------------------------
+    def find(self, token: int, n: int) -> tuple[list[int], int]:
+        """(what followed, how many tokens matched) for the conversation
+        with `token` added to it."""
+        h = self.hist.h
+        if h is None or not h or n < 1:
+            return [], 0
+        end = len(h)                      # where `token` goes
+        places = self.idx.get((h[-1], int(token)))
+        if not places:
+            return [], 0
+        best, best_at = 0, -1
+        top = self.MAX_MATCH
+        for i in reversed(places[-self.MAX_PLACES:]):
+            if i + 1 >= end:
+                continue                  # nothing follows it yet
+            # h[i] == token and h[i - 1] == h[-1]: count on backwards
+            k = 2
+            while k < top and i - k >= 0 and h[i - k] == h[end - k]:
+                k += 1
+            if k > best:
+                best, best_at = k, i
+                if k >= top:
+                    break
+        if best < self.MIN_MATCH:
+            return [], 0
+        return h[best_at + 1:best_at + 1 + n], best
+
+    def propose(self, token: int, n: int) -> list[int]:
+        if self.m is not None and (self.hist.h is None or len(self.hist.h) != self.m.pos):
+            return []
+        out, k = self.find(token, n)
+        if not out:
+            return []
+        if self.seen[k] >= 6 and self.right[k] < self.MIN_RIGHT * self.seen[k]:
+            self.skipped[k] += 1
+            if self.skipped[k] % self.RETRY:
+                return []
+        self._last = (len(self.hist.h) + 1, out[0], k)
+        self.calls += 1
+        self.drafted += len(out)
+        return list(out)
+
+    def describe(self) -> str:
+        return "lookup (what followed the same tokens earlier in the conversation)"
+
+
+def same_vocabulary(a, b) -> str:
+    """Why two tokenizers are not the same one ('' when they are): a
+    drafter's token 4711 must be the model's token 4711."""
+    ta, tb = a.tokens, b.tokens
+    if len(ta) != len(tb):
+        return f"its vocabulary has {len(tb):,} tokens, the model's {len(ta):,}"
+    if ta != tb:
+        i = next(i for i, (x, y) in enumerate(zip(ta, tb)) if x != y)
+        return f"token {i} is {tb[i]!r} there and {ta[i]!r} in the model"
+    return ""
+
+
+class ModelDrafter(Drafter):
+    """A second, small model that drafts: it reads the same conversation
+    and its own most likely next tokens are the guesses. It must have the
+    model's tokenizer (the same strings under the same numbers); anything
+    else is refused.
+
+    It is kept in step with the model lazily: before it guesses, it goes
+    back to where its own tokens stop agreeing with the conversation and
+    reads on from there, so guesses that were right are not read twice. (A
+    small model with running state cannot go back to any token, only to a
+    copy of its state; one is taken before every guess.)
+
+    Threads. The core's thread pool, and several of its switches, belong to
+    the process, not to a model, so two passes cannot run at once: the small
+    model guesses between the model's passes, never beside them, and has no
+    way to take cores from it. What it costs is time and heat, and the
+    Speculator counts the time against drafting. `threads` > 0 gives the
+    small model's passes that many threads (a small model gains little from
+    many, and fewer cores busy means less heat for the model's own passes);
+    0 leaves the pool as the model has it. It runs on the processor."""
+
+    name = "draft model"
+
+    def __init__(self, model, path: str | Path, threads: int = 0, small=None):
+        from .fast import FastModel, Unsupported
+        self.m = model
+        self.lib = model.lib
+        self.path = Path(path)
+        self.threads = max(0, int(threads))
+        main_threads = int(getattr(model, "blas_threads", 0) or 0)
+        try:
+            self.s = small if small is not None else FastModel(
+                self.path, n_ctx=model.n_ctx, n_threads=self.threads or main_threads,
+                device="cpu")
+        finally:
+            if main_threads:
+                self.lib.rc_set_threads(main_threads)     # loading a model sets the pool
+        why = same_vocabulary(model.tok, self.s.tok)
+        if why:
+            self.s.close()
+            raise Unsupported(f"it has a different tokenizer ({why})")
+        self.hist = _History()            # the conversation, as the model reports it
+        self.own: list[int] = []          # the tokens the small model has read
+        self.calls = self.drafted = self.read = 0
+        try:
+            self.ram_bytes = sum(Path(q).stat().st_size for q in self.s.file.paths)
+        except Exception:
+            self.ram_bytes = 0
+
+    # -- what the model tells it -------------------------------------------
+    def advance(self, token: int, pos: int, hidden) -> None:
+        self.hist.advance(token, pos)
+
+    def truncate(self, n: int) -> None:
+        if self.hist.h is not None:
+            del self.hist.h[n:]
+
+    def reset(self) -> None:
+        self.hist.h = []
+
+    def unseen(self) -> None:
+        self.hist.h = None
+
+    def sync(self, tokens: list[int]) -> None:
+        self.hist.h = [int(t) for t in tokens]
+        self._catch_up(self.hist.h)
+
+    def resize(self, n_ctx: int) -> None:
+        try:
+            if n_ctx > self.s.n_ctx:
+                self.s.recache(min(int(n_ctx), self.s.max_window()))
+                self.own = self.own[:self.s.pos]
+        except Exception:
+            pass
+
+    # -- guessing ------------------------------------------------------------
+    def _with_threads(self, fn):
+        main = int(getattr(self.m, "blas_threads", 0) or 0)
+        if not self.threads or not main or self.threads == main:
+            return fn()
+        self.lib.rc_set_threads(self.threads)
+        try:
+            return fn()
+        finally:
+            self.lib.rc_set_threads(main)
+
+    def _catch_up(self, want: list[int]):
+        """Make the small model hold exactly `want`. Returns its scores
+        after the last token, or None when nothing had to be read (or it
+        does not fit)."""
+        s = self.s
+        if len(want) > s.n_ctx or not want:
+            return None
+        own = self.own
+        same = 0
+        top = min(len(own), len(want))
+        while same < top and own[same] == want[same]:
+            same += 1
+        if same == len(want) and len(own) == same:
+            return None
+        if same == len(want):
+            same -= 1                     # the scores after the last token are wanted
+        if same < len(own):
+            same = s.truncate(same)       # running state: back to a copy, maybe earlier
+            del own[same:]
+        new = want[same:]
+        self.read += len(new)
+        out = self._with_threads(lambda: s.forward(new))
+        own.extend(new)
+        s.snapshot()
+        return out
+
+    def propose(self, token: int, n: int) -> list[int]:
+        h = self.hist.h
+        s = self.s
+        if h is None or len(h) != self.m.pos or n < 1 or len(h) + 1 + n > s.n_ctx:
+            return []
+        logits = self._catch_up(h + [int(token)])
+        if logits is None:                # it already holds this: its scores are gone
+            same = s.truncate(len(h))
+            del self.own[same:]
+            logits = self._catch_up(h + [int(token)])
+            if logits is None:
+                return []
+        out: list[int] = []
+
+        def run():
+            lg = logits
+            for i in range(n):
+                t = int(np.argmax(lg[-1]))
+                out.append(t)
+                if i + 1 < n:
+                    lg = s.forward([t])
+                    self.own.append(t)
+                    self.read += 1
+        self._with_threads(run)
+        self.calls += 1
+        self.drafted += len(out)
+        return out
+
+    def describe(self) -> str:
+        t = f", {self.threads} threads" if self.threads else ""
+        return (f"the small model {self.path.name} "
+                f"({self.ram_bytes / (1 << 20):,.0f} MB{t}, between the model's passes)")
+
+    def close(self) -> None:
+        try:
+            self.s.close()
+        except Exception:
+            pass
+
+
+class ChainDrafter(Drafter):
+    """Several drafters asked in turn: the first that has anything to
+    propose is taken. Put the one that costs nothing first."""
+
+    def __init__(self, parts: list[Drafter]):
+        self.parts = list(parts)
+        self.name = " + ".join(d.name for d in self.parts)
+        self.asked = [0] * len(self.parts)
+
+    @property
+    def ram_bytes(self) -> int:
+        return sum(int(getattr(d, "ram_bytes", 0) or 0) for d in self.parts)
+
+    def propose(self, token: int, n: int) -> list[int]:
+        for i, d in enumerate(self.parts):
+            out = d.propose(token, n)
+            if out:
+                self.asked[i] += 1
+                return out
+        return []
+
+    def advance(self, token: int, pos: int, hidden) -> None:
+        for d in self.parts:
+            d.advance(token, pos, hidden)
+
+    def truncate(self, n: int) -> None:
+        for d in self.parts:
+            d.truncate(n)
+
+    def reset(self) -> None:
+        for d in self.parts:
+            d.reset()
+
+    def resize(self, n_ctx: int) -> None:
+        for d in self.parts:
+            d.resize(n_ctx)
+
+    def unseen(self) -> None:
+        for d in self.parts:
+            d.unseen()
+
+    def sync(self, tokens: list[int]) -> None:
+        for d in self.parts:
+            d.sync(tokens)
+
+    def describe(self) -> str:
+        return ", then ".join(d.describe() for d in self.parts)
+
+    def close(self) -> None:
+        for d in self.parts:
+            d.close()
 
 
 class MtpDrafter(Drafter):
@@ -358,6 +801,13 @@ class MtpDrafter(Drafter):
             self.first = min(self.first, n)
         self._written = None
 
+    def unseen(self) -> None:
+        self.filled = -1
+
+    def describe(self) -> str:
+        return (f"the model's draft head {self.path.name} "
+                f"({self.ram_bytes / (1 << 20):,.0f} MB)")
+
     def _embed(self, token: int) -> np.ndarray:
         if self.embd_rows is not None:
             return np.ascontiguousarray(self.embd_rows.get([int(token)])[0], dtype=np.float32)
@@ -569,6 +1019,12 @@ class Speculator:
         self.finish()
         self.passes = self.plain = self.proposed = self.accepted = 0
 
+    def sync(self, tokens) -> None:
+        """The model holds exactly these tokens (the prompt has been read):
+        a drafter that works from the conversation is told all of it."""
+        self.finish()
+        self.d.sync([int(t) for t in tokens])
+
     def finish(self) -> None:
         """The reply is over: nothing guessed stays pending."""
         if self.pending:
@@ -578,4 +1034,6 @@ class Speculator:
     def stats(self) -> dict:
         return {"passes": self.passes, "plain": self.plain, "proposed": self.proposed,
                 "accepted": self.accepted,
-                "accept_rate": self.accepted / self.proposed if self.proposed else 0.0}
+                "accept_rate": self.accepted / self.proposed if self.proposed else 0.0,
+                "ahead": self.cur if self.auto else self.ahead,
+                "cost": {n: round(r, 3) for n, r in sorted(self.rel.items())}}

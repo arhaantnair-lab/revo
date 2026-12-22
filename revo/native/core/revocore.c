@@ -1168,6 +1168,123 @@ static inline float frow_q5_k(const uint8_t *row, int64_t nb, const int8_t *xq,
     accm = _mm_add_ss(accm, _mm_shuffle_ps(accm, accm, 1));
     return hsum_ps8(accf) - _mm_cvtss_f32(accm);
 }
+
+/* One row against K inputs. A row's weights are taken out of the file's bits
+ * once and multiplied into each input in turn, instead of being taken out
+ * again for every input: for the 4-, 5- and 6-bit formats that is about
+ * half of what a row costs. Every sum is the one frow_q4_k / frow_q5_k /
+ * frow_q6_k makes for that input, in the same order: whole numbers per
+ * block, then the same float steps, so the results are the same to the bit.
+ * xq / xs / bs: K of each, as quantize_x leaves them. */
+#define FROWK_MAX 8
+static inline void frowk_q45_k(int five, const uint8_t *row, int64_t nb, int K,
+                               const int8_t *const *xq, const float *const *xs,
+                               const int16_t *const *bs, float *out) {
+    const __m256i m4 = _mm256_set1_epi8(0x0f), b16 = _mm256_set1_epi8(16);
+    const int bsz = five ? 176 : 144;
+    __m256 accf[FROWK_MAX];
+    __m128 accm[FROWK_MAX];
+    for (int j = 0; j < K; j++) { accf[j] = _mm256_setzero_ps(); accm[j] = _mm_setzero_ps(); }
+    for (int64_t b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * bsz;
+        uint32_t ut[4];
+        memcpy(ut, p + 4, 12);
+        ut[3] = ((ut[2] >> 4) & 0x0f0f0f0fu) | (((ut[1] >> 6) & 0x03030303u) << 4);
+        const uint32_t ua = ut[1] & 0x3f3f3f3fu;
+        ut[1] = (ut[2] & 0x0f0f0f0fu) | (((ut[0] >> 6) & 0x03030303u) << 4);
+        ut[2] = ua;
+        ut[0] &= 0x3f3f3f3fu;                 /* bytes 0-7: scales, 8-15: mins */
+        const __m256i sm = _mm256_cvtepu8_epi16(
+            _mm_set_epi32((int)ut[3], (int)ut[2], (int)ut[1], (int)ut[0]));
+        const __m128i sc = _mm256_castsi256_si128(sm);
+        const __m256i scv = _mm256_set_m128i(sc, sc);
+        const __m128i mn = _mm256_extracti128_si256(sm, 1);
+        __m256i w[8], pk[8];
+        if (five) {
+            const __m256i h = _mm256_loadu_si256((const __m256i *)(p + 16));
+#define Q5W(c, hlo, hhi) do { \
+            const __m256i v = _mm256_loadu_si256((const __m256i *)(p + 48 + 32 * c)); \
+            w[2 * c] = _mm256_or_si256(_mm256_and_si256(v, m4), _mm256_and_si256(hlo, b16)); \
+            w[2 * c + 1] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(v, 4), m4), \
+                                           _mm256_and_si256(hhi, b16)); } while (0)
+            Q5W(0, _mm256_slli_epi16(h, 4), _mm256_slli_epi16(h, 3));
+            Q5W(1, _mm256_slli_epi16(h, 2), _mm256_slli_epi16(h, 1));
+            Q5W(2, h,                       _mm256_srli_epi16(h, 1));
+            Q5W(3, _mm256_srli_epi16(h, 2), _mm256_srli_epi16(h, 3));
+#undef Q5W
+        } else {
+            for (int c = 0; c < 4; c++) {
+                const __m256i v = _mm256_loadu_si256((const __m256i *)(p + 16 + 32 * c));
+                w[2 * c] = _mm256_and_si256(v, m4);
+                w[2 * c + 1] = _mm256_and_si256(_mm256_srli_epi16(v, 4), m4);
+            }
+        }
+        for (int c = 0; c < 8; c++) pk[c] = PICK(scv, c);
+        const float d = h2f(p), dm = h2f(p + 2);
+        for (int j = 0; j < K; j++) {
+            const int8_t *x = xq[j] + b * 256;
+            const int16_t *sb = bs[j] + b * 16;
+            __m256i acc = _mm256_setzero_si256();
+            for (int c = 0; c < 8; c++)
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(w[c], _mm256_loadu_si256((const __m256i *)(x + 32 * c))),
+                    pk[c]));
+            const __m128i s32 = _mm_hadd_epi16(_mm_loadu_si128((const __m128i *)sb),
+                                               _mm_loadu_si128((const __m128i *)(sb + 8)));
+            const __m128i mt = _mm_madd_epi16(mn, s32);
+            accf[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc), _mm256_set1_ps(d * xs[j][b]), accf[j]);
+            accm[j] = _mm_fmadd_ps(_mm_cvtepi32_ps(mt), _mm_set1_ps(dm * xs[j][b]), accm[j]);
+        }
+    }
+    for (int j = 0; j < K; j++) {
+        __m128 am = accm[j];
+        am = _mm_add_ps(am, _mm_movehl_ps(am, am));
+        am = _mm_add_ss(am, _mm_shuffle_ps(am, am, 1));
+        out[j] = hsum_ps8(accf[j]) - _mm_cvtss_f32(am);
+    }
+}
+static inline void frowk_q6_k(const uint8_t *row, int64_t nb, int K,
+                              const int8_t *const *xq, const float *const *xs,
+                              const int16_t *const *bs, float *out) {
+    const __m256i m4 = _mm256_set1_epi8(0x0f), mh = _mm256_set1_epi8(0x30);
+    __m256 accf[FROWK_MAX];
+    for (int j = 0; j < K; j++) accf[j] = _mm256_setzero_ps();
+    for (int64_t b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * 210;
+        const __m128i s8 = _mm_loadu_si128((const __m128i *)(p + 192));
+        const __m256i eo = scales_eo(s8);
+        const __m256i s16 = _mm256_cvtepi8_epi16(s8);
+        __m256i w[8], pk[8];
+        for (int n = 0; n < 2; n++) {
+            const __m256i la = _mm256_loadu_si256((const __m256i *)(p + 64 * n));
+            const __m256i lb = _mm256_loadu_si256((const __m256i *)(p + 64 * n + 32));
+            const __m256i h  = _mm256_loadu_si256((const __m256i *)(p + 128 + 32 * n));
+            w[4 * n]     = _mm256_or_si256(_mm256_and_si256(la, m4),
+                                           _mm256_and_si256(_mm256_slli_epi16(h, 4), mh));
+            w[4 * n + 1] = _mm256_or_si256(_mm256_and_si256(lb, m4),
+                                           _mm256_and_si256(_mm256_slli_epi16(h, 2), mh));
+            w[4 * n + 2] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(la, 4), m4),
+                                           _mm256_and_si256(h, mh));
+            w[4 * n + 3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lb, 4), m4),
+                                           _mm256_and_si256(_mm256_srli_epi16(h, 2), mh));
+        }
+        for (int c = 0; c < 8; c++) pk[c] = PICK(eo, c);
+        const float d = h2f(p + 208);
+        for (int j = 0; j < K; j++) {
+            const int8_t *x = xq[j] + b * 256;
+            __m256i acc = _mm256_setzero_si256();
+            for (int c = 0; c < 8; c++)
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(w[c], _mm256_loadu_si256((const __m256i *)(x + 32 * c))),
+                    pk[c]));
+            const __m256i mt = _mm256_madd_epi16(
+                s16, _mm256_loadu_si256((const __m256i *)(bs[j] + b * 16)));
+            acc = _mm256_sub_epi32(acc, _mm256_slli_epi32(mt, 5));
+            accf[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc), _mm256_set1_ps(d * xs[j][b]), accf[j]);
+        }
+    }
+    for (int j = 0; j < K; j++) out[j] = hsum_ps8(accf[j]);
+}
 #undef PICK
 
 #endif
@@ -2180,6 +2297,14 @@ static void mo_down(void *p, int64_t lo, int64_t hi) {
  * the same expert -- usual when reading a prompt -- each of that expert's
  * blocks is unpacked once and used for all of them.
  *   x [n, n_embd]   ex, wt [n, k]   out [n, n_embd]                       */
+/* Experts read from the drive sit in whatever slots of the cache were free,
+ * and `ex` then names slots. One token's experts are added up in the order
+ * of their numbers; so that the sum does not depend on which slots they
+ * happen to be in (it would, in its last bit), the caller says here which
+ * expert each of ex is, and they are added up in the order of those: the
+ * very order used when all experts are in memory. NULL: ex are the experts. */
+static const int32_t *g_moe_ids = NULL;
+
 RC_API int rc_moe(int tg, const uint8_t *wg, int tu, const uint8_t *wu,
                   int td, const uint8_t *wd, int n_expert,
                   int64_t n_ff, int64_t n_embd,
@@ -2225,6 +2350,19 @@ RC_API int rc_moe(int tg, const uint8_t *wg, int tu, const uint8_t *wu,
         int c = first[e + 1] - first[e];
         if (c) act[n_act++] = e;
         if (c > max_cnt) max_cnt = c;
+    }
+    if (g_moe_ids && n == 1 && n_act > 1 && n_act <= 64) {
+        int32_t key[64];
+        for (int a = 0; a < n_act; a++) {
+            key[a] = act[a];
+            for (int j = 0; j < k; j++) if (ex[j] == act[a]) { key[a] = g_moe_ids[j]; break; }
+        }
+        for (int a = 1; a < n_act; a++) {           /* few: sorted by insertion */
+            const int e = act[a]; const int32_t ke = key[a];
+            int b = a - 1;
+            for (; b >= 0 && key[b] > ke; b--) { act[b + 1] = act[b]; key[b + 1] = key[b]; }
+            act[b + 1] = e; key[b + 1] = ke;
+        }
     }
 
     #pragma omp parallel for schedule(static) if (n > 8)
@@ -3406,8 +3544,10 @@ RC_API int rc_decode(const rc_model *m, float *h, int64_t pos, float *logits,
                 rc = xc_get(xc, ex, kk, sx);
                 if (rc) break;
                 g_pf_skip = 1;
+                g_moe_ids = ex;
                 rc = rc_moe(ly->tg, xc->arena[0], ly->tu, xc->arena[1], ly->td, xc->arena[2],
                             xc->slots, m->n_ff, E, x, 1, sx, wts, kk, tmp);
+                g_moe_ids = NULL;
                 g_pf_skip = 0;
             } else
             rc = rc_moe(ly->tg, ly->g, ly->tu, ly->u, ly->td, ly->d, ne, m->n_ff, E,
@@ -3458,7 +3598,8 @@ RC_API int rc_gemv_any(int type, const uint8_t *w, int64_t rows, int64_t cols,
  * new one is written (NULL = the layer's own, in place); a token decoded
  * ahead of time writes somewhere else, so that it can be taken back */
 typedef struct { const rc_model *m; const rc_layer *ly; const float *qkv, *z, *ba;
-                 float *cv, *o; const float *st_src; float *st_dst; } dl_ctx;
+                 float *cv, *o; const float *st_src; float *st_dst;
+                 const float *S_src; float *S_dst; } dl_ctx;   /* the heads' matrices, likewise */
 static void dl_conv(void *p, int64_t lo, int64_t hi) {
     const dl_ctx *x = (const dl_ctx *)p;
     const rc_layer *ly = x->ly;
@@ -3495,11 +3636,13 @@ static void dl_heads(void *p, int64_t lo, int64_t hi) {
         const float al = (ly->al ? ba[nv + hh] : ba[g * 2 * rf + rf + r]) + ly->ssm_dt[hh];
         const float decay = expf((al > 20.0f ? al : log1pf(expf(al))) * ly->ssm_a[hh]);
         const float *qh = cv + g * ds, *kh = cv + key + g * ds, *vh = cv + 2 * key + hh * ds;
-        float *M = ly->S + (size_t)hh * ds * ds, *oh = o + hh * ds;
+        const float *M0 = (x->S_src ? x->S_src : ly->S) + (size_t)hh * ds * ds;
+        float *M = (x->S_dst ? x->S_dst : ly->S) + (size_t)hh * ds * ds, *oh = o + hh * ds;
         float ss = 0.0f;
         for (int j = 0; j < ds; j++) {
+            const float *Sj = M0 + (size_t)j * ds;
             float *Mj = M + (size_t)j * ds;
-            for (int i = 0; i < ds; i++) Mj[i] *= decay;
+            for (int i = 0; i < ds; i++) Mj[i] = Sj[i] * decay;
             const float d = (vh[j] - dotf(Mj, kh, ds)) * beta;
             for (int i = 0; i < ds; i++) Mj[i] += d * kh[i];
             oh[j] = dotf(Mj, qh, ds) * oscale;
@@ -3517,11 +3660,38 @@ static void dl_heads(void *p, int64_t lo, int64_t hi) {
         }
 }
 
+/* A delta-net layer between its matrices: the convolution, the unit-length
+ * queries and keys, the heads. wk: [qkv | cv | z | o] as delta_layer lays it
+ * out, qkv and z filled in; ba: beta and alpha. c_src / c_dst, S_src / S_dst:
+ * where this layer's convolution history and head matrices are read and
+ * where the new ones are written (NULL = the layer's own, in place). */
+static void delta_mid(const rc_model *m, const rc_layer *ly, float *wk, const float *ba,
+                      const float *c_src, float *c_dst, const float *S_src, float *S_dst) {
+    const int nk = m->nk, nv = m->nv, ds = m->d_state;
+    const int key = nk * ds, val = nv * ds, cd = 2 * key + val;
+    float *qkv = wk, *cv = qkv + cd, *z = cv + cd, *o = z + val;
+    /* a short causal convolution over the last d_conv tokens, per channel */
+    dl_ctx dc = { m, ly, qkv, z, ba, cv, o, c_src, c_dst, S_src, S_dst };
+    rc_pfor(cd, 512, dl_conv, &dc);
+    for (int g = 0; g < 2 * nk; g++) {            /* unit-length queries and keys */
+        float *p = cv + g * ds, ss = 0.0f;
+        for (int j = 0; j < ds; j++) ss += p[j] * p[j];
+        const float sc = 1.0f / sqrtf(ss + m->eps);
+        for (int j = 0; j < ds; j++) p[j] *= sc;
+    }
+    rc_pfor(nv, 1, dl_heads, &dc);
+}
+
+static int delta_ok(const rc_model *m) {
+    const int nk = m->nk, nv = m->nv, ds = m->d_state, kc = m->d_conv;
+    return !(nk < 1 || nv < nk || nv % nk || nv > 256 || ds < 1 || ds > 512 || kc < 2);
+}
+
 static int delta_layer(const rc_model *m, const rc_layer *ly, const float *x,
                        float *out, float *wk, qvec *qv) {
-    const int E = m->n_embd, nk = m->nk, nv = m->nv, ds = m->d_state, kc = m->d_conv;
-    const int key = nk * ds, val = nv * ds, cd = 2 * key + val, rf = nv / nk;
-    if (nk < 1 || nv < nk || nv % nk || nv > 256 || ds < 1 || ds > 512 || kc < 2) return -1;
+    const int E = m->n_embd, nk = m->nk, nv = m->nv, ds = m->d_state;
+    const int key = nk * ds, val = nv * ds, cd = 2 * key + val;
+    if (!delta_ok(m)) return -1;
     float *qkv = wk, *cv = qkv + cd, *z = cv + cd, *o = z + val;
     float ba[512];
     int rc = gemv_any(ly->tq, ly->q, cd, E, x, NULL, qkv, qv);
@@ -3533,16 +3703,8 @@ static int delta_layer(const rc_model *m, const rc_layer *ly, const float *x,
         rc = gemv_any(ly->tba, ly->ba, 2 * nv, E, x, NULL, ba, qv);
     }
     if (rc) return rc;
-    /* a short causal convolution over the last d_conv tokens, per channel */
-    dl_ctx dc = { m, ly, qkv, z, ba, cv, o, NULL, NULL };
-    rc_pfor(cd, 512, dl_conv, &dc);
-    for (int g = 0; g < 2 * nk; g++) {            /* unit-length queries and keys */
-        float *p = cv + g * ds, ss = 0.0f;
-        for (int j = 0; j < ds; j++) ss += p[j] * p[j];
-        const float sc = 1.0f / sqrtf(ss + m->eps);
-        for (int j = 0; j < ds; j++) p[j] *= sc;
-    }
-    rc_pfor(nv, 1, dl_heads, &dc);
+    (void)cv;
+    delta_mid(m, ly, wk, ba, NULL, NULL, NULL, NULL);
     rc = gemv_any(ly->tso, ly->so, E, val, o, NULL, out, qv);
     return rc;
 }
@@ -3640,19 +3802,37 @@ static int mat_mul(int type, const uint8_t *w, int64_t rows, int64_t cols,
  *   out = Wo concat_h( Wvb_h mix_h )
  * Only [c | kpos] is cached per token: kv_rank + n_rot numbers, for every
  * head together. x: the normed input. out: [n_embd]. wk: scratch. */
+static int mla_mid(const rc_model *m, const rc_layer *ly, int64_t pos,
+                   const float *c, const float *s, float *wk, qvec *qv);
 static int mla_layer(const rc_model *m, const rc_layer *ly, const float *x, int64_t pos,
                      const float *c, const float *s, float *out, float *wk, qvec *qv) {
     const int E = m->n_embd, nh = m->n_head, QR = m->q_rank, KR = m->kv_rank;
     const int hk = m->hk_mla, hv = m->hv_mla, nrot = m->n_rot, nope = hk - nrot;
     const int D = KR + nrot;
     float *qr = wk, *q = qr + QR, *kvp = q + (size_t)nh * hk;
-    float *Q = kvp + D, *mix = Q + (size_t)nh * D, *att = mix + (size_t)nh * KR;
+    float *att = kvp + D + (size_t)nh * D + (size_t)nh * KR;
+    (void)hv; (void)nope;
     int rc = mat_mul(ly->tqa, ly->qa, QR, E, x, qr, qv);
     if (rc) return rc;
     rms_norm(qr, ly->qa_norm, QR, m->eps, qr);
     rc = mat_mul(ly->tqb, ly->qb, (int64_t)nh * hk, QR, qr, q, qv);
     if (!rc) rc = mat_mul(ly->tkva, ly->kva, D, E, x, kvp, qv);
+    if (!rc) rc = mla_mid(m, ly, pos, c, s, wk, qv);
     if (rc) return rc;
+    return gemv_any(ly->to, ly->o, E, (int64_t)nh * hv, att, ly->bo, out, qv);
+}
+
+/* mla_layer between its matrices: from q (per head) and the compressed key
+ * in wk (laid out as mla_layer lays it out) to what the output matrix is
+ * given. Stores this position's key. */
+static int mla_mid(const rc_model *m, const rc_layer *ly, int64_t pos,
+                   const float *c, const float *s, float *wk, qvec *qv) {
+    const int nh = m->n_head, QR = m->q_rank, KR = m->kv_rank;
+    const int hk = m->hk_mla, hv = m->hv_mla, nrot = m->n_rot, nope = hk - nrot;
+    const int D = KR + nrot;
+    float *qr = wk, *q = qr + QR, *kvp = q + (size_t)nh * hk;
+    float *Q = kvp + D, *mix = Q + (size_t)nh * D, *att = mix + (size_t)nh * KR;
+    int rc = 0;
     float *krow = ly->mk + (size_t)pos * D;
     rms_norm(kvp, ly->kva_norm, KR, m->eps, krow);
     memcpy(krow + KR, kvp + KR, sizeof(float) * (size_t)nrot);
@@ -3697,8 +3877,7 @@ static int mla_layer(const rc_model *m, const rc_layer *ly, const float *x, int6
                      (ly->tvb < 0 ? sizeof(float) * (size_t)KR
                                   : (size_t)row_bytes_any(ly->tvb, KR)),
                      hv, KR, mix + (size_t)i * KR, att + (size_t)i * hv, qv);
-    if (rc) return rc;
-    return gemv_any(ly->to, ly->o, E, (int64_t)nh * hv, att, ly->bo, out, qv);
+    return rc;
 }
 
 /* ----------------------------------------------- Qwen4: several streams */
@@ -4391,9 +4570,14 @@ static int nemo_decode(const rc_model *m, const float *h0, int64_t pos, float *l
  * input in turn, each product computed exactly as gemv_any computes it.
  * y[i * K + j]: matrix i applied to input j. v256 / v32: K of each. */
 #define NK_MAX 8
+/* 1: a row's weights are unpacked once for all the inputs of a pass over
+ * several tokens (frowk_*); 0: once per input. Both give the same bits; the
+ * tests compare them. */
+static int g_kshare = 1;
+RC_API void rc_kshare(int on) { g_kshare = on ? 1 : 0; }
 typedef struct { int n, K; int type[GX_MAX]; const uint8_t *w[GX_MAX]; int64_t rb[GX_MAX];
                  int64_t first[GX_MAX + 1]; float *y[GX_MAX][NK_MAX]; int64_t cols;
-                 const qvec *v[GX_MAX][NK_MAX]; } gk_ctx;
+                 const qvec *v[GX_MAX][NK_MAX]; const float *b[GX_MAX]; } gk_ctx;
 static void gk_run(void *p, int64_t lo, int64_t hi) {
     const gk_ctx *c = (const gk_ctx *)p;
     const int K = c->K;
@@ -4401,17 +4585,39 @@ static void gk_run(void *p, int64_t lo, int64_t hi) {
         const int64_t a = lo > c->first[i] ? lo : c->first[i];
         const int64_t b = hi < c->first[i + 1] ? hi : c->first[i + 1];
         const int type = c->type[i];
+        const float *bias = c->b[i];
+#ifdef RC_AVX2
+        if (K > 1 && K <= FROWK_MAX && g_fused_k && g_kshare &&
+            (type == T_Q4_K || type == T_Q5_K || type == T_Q6_K)) {
+            /* the row's weights taken out of its bits once for all K inputs */
+            const int8_t *xq[FROWK_MAX]; const float *xs[FROWK_MAX]; const int16_t *bs[FROWK_MAX];
+            float o[FROWK_MAX];
+            const int64_t nb = c->cols / 256;
+            for (int j = 0; j < K; j++) {
+                xq[j] = c->v[i][j]->q; xs[j] = c->v[i][j]->s; bs[j] = c->v[i][j]->b;
+            }
+            for (int64_t r = a; r < b; r++) {
+                const int64_t rr = r - c->first[i];
+                const uint8_t *row = c->w[i] + rr * c->rb[i];
+                if (type == T_Q6_K) frowk_q6_k(row, nb, K, xq, xs, bs, o);
+                else frowk_q45_k(type == T_Q5_K, row, nb, K, xq, xs, bs, o);
+                for (int j = 0; j < K; j++) c->y[i][j][rr] = o[j] + (bias ? bias[rr] : 0.0f);
+            }
+            continue;
+        }
+#endif
         for (int64_t r = a; r < b; r++) {
             const int64_t rr = r - c->first[i];
             const uint8_t *row = c->w[i] + rr * c->rb[i];
             for (int j = 0; j < K; j++)
-                c->y[i][j][rr] = row_dot_any(type, row, c->cols, c->v[i][j]);
+                c->y[i][j][rr] = row_dot_any(type, row, c->cols, c->v[i][j])
+                               + (bias ? bias[rr] : 0.0f);
         }
     }
 }
-static int gemv_k(int n, const int *type, const uint8_t *const *w, const int64_t *rows,
-                  int K, float *const *y, int64_t cols, const float *const *x,
-                  qvec *v256, qvec *v32) {
+static int gemv_kb(int n, const int *type, const uint8_t *const *w, const int64_t *rows,
+                   const float *const *bias, int K, float *const *y, int64_t cols,
+                   const float *const *x, qvec *v256, qvec *v32) {
     if (n < 1 || n > GX_MAX || K < 1 || K > NK_MAX) return -1;
     gk_ctx c;
     int did256 = 0, did32 = 0;
@@ -4429,6 +4635,7 @@ static int gemv_k(int n, const int *type, const uint8_t *const *w, const int64_t
             did256 = 1;
         }
         c.type[i] = type[i]; c.w[i] = w[i];
+        c.b[i] = bias ? bias[i] : NULL;
         c.rb[i] = row_bytes_any(type[i], cols);
         for (int j = 0; j < K; j++) {
             c.y[i][j] = y[i * K + j];
@@ -4439,9 +4646,42 @@ static int gemv_k(int n, const int *type, const uint8_t *const *w, const int64_t
     rc_pfor(c.first[n], pf_chunk(c.first[n]), gk_run, &c);
     return 0;
 }
+static int gemv_k(int n, const int *type, const uint8_t *const *w, const int64_t *rows,
+                  int K, float *const *y, int64_t cols, const float *const *x,
+                  qvec *v256, qvec *v32) {
+    return gemv_kb(n, type, w, rows, NULL, K, y, cols, x, v256, v32);
+}
 static int gemv_k1(int type, const uint8_t *w, int64_t rows, int K, float *const *y,
                    int64_t cols, const float *const *x, qvec *v256, qvec *v32) {
     return gemv_k(1, &type, &w, &rows, K, y, cols, x, v256, v32);
+}
+static int gemv_k1b(int type, const uint8_t *w, int64_t rows, const float *bias, int K,
+                    float *const *y, int64_t cols, const float *const *x,
+                    qvec *v256, qvec *v32);
+/* y[j] = W x[j] (+ bias) for K inputs, as a pass over several tokens does it.
+ * x: [K][cols], y: [K][rows]. For the tests: each y[j] must be rc_gemv_any's. */
+RC_API int rc_gemv_k(int type, const uint8_t *w, int64_t rows, int64_t cols, int K,
+                     const float *x, const float *bias, float *y) {
+    if (K < 1 || K > NK_MAX || !elems_any(type) || cols % elems_any(type)) return -1;
+    rc_init();
+    qvec a[NK_MAX], b[NK_MAX];
+    const float *xin[NK_MAX];
+    float *yo[NK_MAX];
+    int ok = 1;
+    memset(a, 0, sizeof a); memset(b, 0, sizeof b);
+    for (int j = 0; j < K; j++) {
+        ok = qvec_alloc(&a[j], cols) && ok;
+        ok = qvec_alloc(&b[j], cols) && ok;
+        xin[j] = x + (size_t)j * cols; yo[j] = y + (size_t)j * rows;
+    }
+    int rc = ok ? gemv_k1b(type, w, rows, bias, K, yo, cols, xin, a, b) : -2;
+    for (int j = 0; j < K; j++) { qvec_free(&a[j]); qvec_free(&b[j]); }
+    return rc;
+}
+static int gemv_k1b(int type, const uint8_t *w, int64_t rows, const float *bias, int K,
+                    float *const *y, int64_t cols, const float *const *x,
+                    qvec *v256, qvec *v32) {
+    return gemv_kb(1, &type, &w, &rows, &bias, K, y, cols, x, v256, v32);
 }
 
 /* the router's scores for K inputs, each as router_dots gives it */
@@ -4854,6 +5094,150 @@ done:
     return rc;
 }
 
+/* Which experts a token uses and how much of each, from the router's raw
+ * scores (probs [n_expert], used up). Every way of choosing the models have:
+ * see rc_decode_any. Returns how many. */
+static int route_any(const rc_model *m, const rc_layer *ly, float *probs, int64_t pos, int L,
+                     int32_t *ex, float *wts) {
+    const int ne = m->n_expert > 0 ? m->n_expert : 1;
+    int kk = m->n_used > 64 ? 64 : m->n_used;
+    if (kk > ne) kk = ne;
+    float mx = -INFINITY, sum = 0.0f;
+    for (int e = 0; e < ne; e++) {
+        probs[e] = probs[e]
+                 + (ly->b_router ? ly->b_router[e] : 0.0f);
+        if (g_rt_noise > 0.0f) probs[e] += rt_score(pos, L, e);
+        if (probs[e] > mx) mx = probs[e];
+    }
+    if (m->gating == 0) {         /* probabilities first, then choose */
+        for (int e = 0; e < ne; e++) { probs[e] = expf(probs[e] - mx); sum += probs[e]; }
+        for (int e = 0; e < ne; e++) probs[e] /= sum;
+    }
+    if (m->gating == 2) {
+        /* each expert scored on its own (sigmoid); a per-expert bias
+         * joins in for choosing, but the weight is the bare score */
+        for (int e = 0; e < ne; e++) probs[e] = 1.0f / (1.0f + expf(-probs[e]));
+        if (m->n_group > 1 && m->n_group <= 64 && m->topk_group > 0 &&
+            m->topk_group < m->n_group && ne % m->n_group == 0) {
+            /* DeepSeek V3: a group's worth is its two best experts;
+             * only the best groups may supply experts at all */
+            const int ng = m->n_group, per = ne / ng;
+            float gs[64];
+            for (int g = 0; g < ng; g++) {
+                float a = -INFINITY, b = -INFINITY;
+                for (int e = g * per; e < (g + 1) * per; e++) {
+                    const float sv = probs[e] + (ly->probs_b ? ly->probs_b[e] : 0.0f);
+                    if (sv > a) { b = a; a = sv; } else if (sv > b) b = sv;
+                }
+                gs[g] = per > 1 ? a + b : a;
+            }
+            for (int j = 0; j < m->topk_group; j++) {
+                int best = 0;
+                for (int g = 1; g < ng; g++) if (gs[g] > gs[best]) best = g;
+                gs[best] = -INFINITY;            /* kept */
+            }
+            for (int g = 0; g < ng; g++)
+                if (gs[g] != -INFINITY)
+                    for (int e = g * per; e < (g + 1) * per; e++) probs[e] = -1.0f;
+        }
+        for (int j = 0; j < kk; j++) {
+            int best = -1;
+            float bv = -INFINITY;
+            for (int e = 0; e < ne; e++) {
+                if (probs[e] < 0.0f) continue;          /* taken */
+                const float sv = probs[e] + (ly->probs_b ? ly->probs_b[e] : 0.0f);
+                if (sv > bv) { bv = sv; best = e; }
+            }
+            ex[j] = best; wts[j] = probs[best];
+            probs[best] = -1.0f;
+        }
+    } else
+    for (int j = 0; j < kk; j++) {
+        int best = 0;
+        for (int e = 1; e < ne; e++) if (probs[e] > probs[best]) best = e;
+        ex[j] = best; wts[j] = probs[best];
+        probs[best] = -INFINITY;
+    }
+    if (m->gating == 3) {         /* Llama 4: each chosen expert's own sigmoid */
+        for (int j = 0; j < kk; j++) wts[j] = 1.0f / (1.0f + expf(-wts[j]));
+    } else
+    if (m->gating == 1) {         /* choose by logit, then weigh the chosen */
+        float t2 = 0.0f;
+        for (int j = 0; j < kk; j++) { wts[j] = expf(wts[j] - wts[0]); t2 += wts[j]; }
+        for (int j = 0; j < kk; j++) wts[j] /= t2;
+    } else {
+        float tot = 0.0f;
+        for (int j = 0; j < kk; j++) tot += wts[j];
+        if (m->min_w > 0.0f && tot > 0.0f) {
+            int keep = kk;
+            while (keep > 1 && wts[keep - 1] / tot < m->min_w) keep--;
+            kk = keep;
+        }
+        if (m->moe_norm) {
+            float t2 = 0.0f;
+            for (int j = 0; j < kk; j++) t2 += wts[j];
+            for (int j = 0; j < kk; j++) wts[j] /= t2;
+        }
+        if (m->w_scale != 0.0f)
+            for (int j = 0; j < kk; j++) wts[j] *= m->w_scale;
+    }
+    return kk;
+}
+
+/* The chosen experts on one token's input x, from memory or from the cache
+ * of experts read from the drive. out: [n_embd]. t0p: profiling, or NULL. */
+static int experts_any(const rc_model *m, const rc_layer *ly, const float *x,
+                       const int32_t *ex, const float *wts, int kk, float *tmp, double *t0p) {
+    const int E = m->n_embd, ne = m->n_expert > 0 ? m->n_expert : 1;
+    int rc = 0;
+    const int plain = m->act == 0 && !ly->bg && !ly->bu && !ly->bd &&
+        rc_block_elems(ly->tg) == 256 && rc_block_elems(ly->tu) == 256 &&
+        rc_block_elems(ly->td) == 256 && E % 256 == 0 && m->n_ff % 256 == 0;
+    const uint8_t *eg = ly->g, *eu = ly->u, *ed = ly->d;
+    int32_t sx[64];
+    const int32_t *eex = ex;
+    int ene = ne;
+    /* per-expert biases are indexed by expert, so a model that has
+     * them (gpt-oss) is never given a cache */
+    if (ly->xc) {
+        rc_xc *xc = (rc_xc *)ly->xc;
+        rc = xc_get(xc, ex, kk, sx);
+        if (rc) return rc;
+        eg = xc->arena[0]; eu = xc->arena[1]; ed = xc->arena[2];
+        eex = sx; ene = xc->slots;
+        g_pf_skip = 1;
+    }
+    if (t0p) { double t_ = rc_now(); g_prof[2] += t_ - *t0p; *t0p = t_; }
+    const int64_t per = ly->fused ? 2 * (int64_t)m->n_ff : m->n_ff;
+    if (m->w_in) {
+        /* weight first, expert after: one expert at a time, each on
+         * its own scaled copy of the input */
+        float *xs = (float *)_mm_malloc(sizeof(float) * (size_t)E * 2, 32);
+        const float one = 1.0f;
+        if (!xs) return -2;
+        memset(tmp, 0, sizeof(float) * (size_t)E);
+        for (int j = 0; j < kk && !rc; j++) {
+            for (int i = 0; i < E; i++) xs[i] = x[i] * wts[j];
+            rc = moe_any_per(ly->tg, eg, ly->tu, eu, ly->td, ed,
+                             ly->bg, ly->bu, ly->bd, ene, m->n_ff, E,
+                             xs, 1, eex + j, &one, 1, m->act, xs + E, per);
+            for (int i = 0; i < E; i++) tmp[i] += xs[E + i];
+        }
+        _mm_free(xs);
+    } else if (plain && !ly->fused) {
+        g_moe_ids = ly->xc ? ex : NULL;
+        rc = rc_moe(ly->tg, eg, ly->tu, eu, ly->td, ed, ene, m->n_ff, E,
+                    x, 1, eex, wts, kk, tmp);
+        g_moe_ids = NULL;
+    }
+    else
+        rc = moe_any_per(ly->tg, eg, ly->tu, eu, ly->td, ed,
+                         ly->bg, ly->bu, ly->bd, ene, m->n_ff, E,
+                         x, 1, eex, wts, kk, m->act, tmp, per);
+    g_pf_skip = 0;
+    return rc;
+}
+
 RC_API int rc_decode_any(const rc_model *m, float *h, int64_t pos, float *logits,
                          int32_t *used) {
     if (m->nemo) return nemo_decode(m, h, pos, logits, used);
@@ -5023,88 +5407,8 @@ ffn:
             rc = gemv_any(ly->td, ly->d, E, nf, fa, NULL, tmp, &qv);
             if (rc) break;
         } else {
-            int kk = m->n_used > 64 ? 64 : m->n_used;
-            if (kk > ne) kk = ne;
-            float mx = -INFINITY, sum = 0.0f;
             router_dots(ly->router, x, ne, E, probs);
-            for (int e = 0; e < ne; e++) {
-                probs[e] = probs[e]
-                         + (ly->b_router ? ly->b_router[e] : 0.0f);
-                if (g_rt_noise > 0.0f) probs[e] += rt_score(pos, L, e);
-                if (probs[e] > mx) mx = probs[e];
-            }
-            if (m->gating == 0) {         /* probabilities first, then choose */
-                for (int e = 0; e < ne; e++) { probs[e] = expf(probs[e] - mx); sum += probs[e]; }
-                for (int e = 0; e < ne; e++) probs[e] /= sum;
-            }
-            if (m->gating == 2) {
-                /* each expert scored on its own (sigmoid); a per-expert bias
-                 * joins in for choosing, but the weight is the bare score */
-                for (int e = 0; e < ne; e++) probs[e] = 1.0f / (1.0f + expf(-probs[e]));
-                if (m->n_group > 1 && m->n_group <= 64 && m->topk_group > 0 &&
-                    m->topk_group < m->n_group && ne % m->n_group == 0) {
-                    /* DeepSeek V3: a group's worth is its two best experts;
-                     * only the best groups may supply experts at all */
-                    const int ng = m->n_group, per = ne / ng;
-                    float gs[64];
-                    for (int g = 0; g < ng; g++) {
-                        float a = -INFINITY, b = -INFINITY;
-                        for (int e = g * per; e < (g + 1) * per; e++) {
-                            const float sv = probs[e] + (ly->probs_b ? ly->probs_b[e] : 0.0f);
-                            if (sv > a) { b = a; a = sv; } else if (sv > b) b = sv;
-                        }
-                        gs[g] = per > 1 ? a + b : a;
-                    }
-                    for (int j = 0; j < m->topk_group; j++) {
-                        int best = 0;
-                        for (int g = 1; g < ng; g++) if (gs[g] > gs[best]) best = g;
-                        gs[best] = -INFINITY;            /* kept */
-                    }
-                    for (int g = 0; g < ng; g++)
-                        if (gs[g] != -INFINITY)
-                            for (int e = g * per; e < (g + 1) * per; e++) probs[e] = -1.0f;
-                }
-                for (int j = 0; j < kk; j++) {
-                    int best = -1;
-                    float bv = -INFINITY;
-                    for (int e = 0; e < ne; e++) {
-                        if (probs[e] < 0.0f) continue;          /* taken */
-                        const float sv = probs[e] + (ly->probs_b ? ly->probs_b[e] : 0.0f);
-                        if (sv > bv) { bv = sv; best = e; }
-                    }
-                    ex[j] = best; wts[j] = probs[best];
-                    probs[best] = -1.0f;
-                }
-            } else
-            for (int j = 0; j < kk; j++) {
-                int best = 0;
-                for (int e = 1; e < ne; e++) if (probs[e] > probs[best]) best = e;
-                ex[j] = best; wts[j] = probs[best];
-                probs[best] = -INFINITY;
-            }
-            if (m->gating == 3) {         /* Llama 4: each chosen expert's own sigmoid */
-                for (int j = 0; j < kk; j++) wts[j] = 1.0f / (1.0f + expf(-wts[j]));
-            } else
-            if (m->gating == 1) {         /* choose by logit, then weigh the chosen */
-                float t2 = 0.0f;
-                for (int j = 0; j < kk; j++) { wts[j] = expf(wts[j] - wts[0]); t2 += wts[j]; }
-                for (int j = 0; j < kk; j++) wts[j] /= t2;
-            } else {
-                float tot = 0.0f;
-                for (int j = 0; j < kk; j++) tot += wts[j];
-                if (m->min_w > 0.0f && tot > 0.0f) {
-                    int keep = kk;
-                    while (keep > 1 && wts[keep - 1] / tot < m->min_w) keep--;
-                    kk = keep;
-                }
-                if (m->moe_norm) {
-                    float t2 = 0.0f;
-                    for (int j = 0; j < kk; j++) t2 += wts[j];
-                    for (int j = 0; j < kk; j++) wts[j] /= t2;
-                }
-                if (m->w_scale != 0.0f)
-                    for (int j = 0; j < kk; j++) wts[j] *= m->w_scale;
-            }
+            int kk = route_any(m, ly, probs, pos, L, ex, wts);
             n_run += kk;
             if (g_bx_on) {                /* a prompt: the experts run for all tokens later */
                 for (int j = 0; j < g_bx_k; j++) {
@@ -5128,48 +5432,7 @@ ffn:
                 }
             }
             PROF(0);
-            const int plain = m->act == 0 && !ly->bg && !ly->bu && !ly->bd &&
-                rc_block_elems(ly->tg) == 256 && rc_block_elems(ly->tu) == 256 &&
-                rc_block_elems(ly->td) == 256 && E % 256 == 0 && m->n_ff % 256 == 0;
-            const uint8_t *eg = ly->g, *eu = ly->u, *ed = ly->d;
-            int32_t sx[64];
-            const int32_t *eex = ex;
-            int ene = ne;
-            /* per-expert biases are indexed by expert, so a model that has
-             * them (gpt-oss) is never given a cache */
-            if (ly->xc) {
-                rc_xc *xc = (rc_xc *)ly->xc;
-                rc = xc_get(xc, ex, kk, sx);
-                if (rc) break;
-                eg = xc->arena[0]; eu = xc->arena[1]; ed = xc->arena[2];
-                eex = sx; ene = xc->slots;
-                g_pf_skip = 1;
-            }
-            PROF(2);
-            const int64_t per = ly->fused ? 2 * (int64_t)m->n_ff : m->n_ff;
-            if (m->w_in) {
-                /* weight first, expert after: one expert at a time, each on
-                 * its own scaled copy of the input */
-                float *xs = (float *)_mm_malloc(sizeof(float) * (size_t)E * 2, 32);
-                const float one = 1.0f;
-                if (!xs) { rc = -2; break; }
-                memset(tmp, 0, sizeof(float) * (size_t)E);
-                for (int j = 0; j < kk && !rc; j++) {
-                    for (int i = 0; i < E; i++) xs[i] = x[i] * wts[j];
-                    rc = moe_any_per(ly->tg, eg, ly->tu, eu, ly->td, ed,
-                                     ly->bg, ly->bu, ly->bd, ene, m->n_ff, E,
-                                     xs, 1, eex + j, &one, 1, m->act, xs + E, per);
-                    for (int i = 0; i < E; i++) tmp[i] += xs[E + i];
-                }
-                _mm_free(xs);
-            } else if (plain && !ly->fused)
-                rc = rc_moe(ly->tg, eg, ly->tu, eu, ly->td, ed, ene, m->n_ff, E,
-                            x, 1, eex, wts, kk, tmp);
-            else
-                rc = moe_any_per(ly->tg, eg, ly->tu, eu, ly->td, ed,
-                                 ly->bg, ly->bu, ly->bd, ene, m->n_ff, E,
-                                 x, 1, eex, wts, kk, m->act, tmp, per);
-            g_pf_skip = 0;
+            rc = experts_any(m, ly, x, ex, wts, kk, tmp, &t0_);
             if (rc) break;
 shexp:
             PROF(4);
@@ -5201,6 +5464,351 @@ shexp:
     if (used) *used = n_run;
     free(guess);
     _mm_free(x); _mm_free(hcw); qvec_free(&qv);
+    return rc;
+}
+
+/* ------------------------------------- several tokens in one pass, any model */
+
+/* What rc_nemo_decode_k is for NemoChonk, for every model rc_decode_any (and
+ * rc_decode) runs, bar the ones with several streams (Qwen4): the token at
+ * `pos` and the K - 1 guessed to follow it go through the model together.
+ * Layer by layer; within a layer each plain matrix is applied to all K
+ * inputs row by row while the row is in the processor's cache (gemv_kb), so
+ * the matrix comes through memory once and not K times; whatever a token
+ * reads that an earlier token wrote (keys and values, the delta-net state)
+ * is done token by token in order; and the experts run a token at a time in
+ * order too, because under a RAM limit they share a cache that one token
+ * may push another's out of. Each number is computed by the very code, in
+ * the very order, that K calls of rc_decode_any use, so the scores and all
+ * that is stored are the same to the bit.
+ *
+ * Taking a guess back: keys and values (and a latent-attention layer's
+ * compressed key) are stored by position, so a wrong guess's are written
+ * over later. The delta-net state is not: token j reads state set j - 1 and
+ * writes set j (token 0 works in place on set 0, the layers' own), and the
+ * caller makes the set of the last token it keeps the model's own by
+ * exchanging pointers. Sset / Cset: K pointers each to the whole arrays (all
+ * layers' head matrices; all layers' convolution histories), laid out as
+ * set 0 is. May be NULL when K = 1 or no layer keeps a state.
+ *
+ * The caller sees to what changes with the position outside this file
+ * (attn_scale, q_mul): they must hold for all K positions.
+ * h0: [K][n_embd], the embeddings. logits: [K][n_vocab] or NULL.
+ * used: [K] experts run per token, or NULL. */
+typedef struct {
+    float *h, *x, *tmp, *ao, *q, *att, *k, *v, *fg, *fu, *fa, *probs, *wk, *mwk;
+    float ba[512], wts[64];
+    int32_t ex[64];
+    int kk;
+} dk_tok;
+
+RC_API int rc_decode_k_ok(const rc_model *m) {
+    if (m->nemo || m->hc || m->n_layer < 1 || m->n_head < 1 || m->n_kv < 1) return 0;
+    for (int L = 0; L < m->n_layer; L++) {
+        const rc_layer *ly = &m->layers[L];
+        if (ly->kind < 0 || ly->kind > 2) return 0;
+        if (ly->kind == 1 && !delta_ok(m)) return 0;
+        if (ly->pk) return 0;
+    }
+    return 1;
+}
+
+RC_API int rc_decode_k(const rc_model *m, int K, const float *h0, int64_t pos, float *logits,
+                       float *const *Sset, float *const *Cset, int32_t *used) {
+    if (K < 1 || K > NK_MAX || g_bl_on || !rc_decode_k_ok(m)) return -1;
+    const int E = m->n_embd, hd = m->hd, nh = m->n_head, nkv = m->n_kv;
+    const int A = nh * hd, KV = nkv * hd;
+    int F = m->n_ff > m->n_ff_sh ? m->n_ff : m->n_ff_sh;
+    if (m->n_ff_max > F) F = m->n_ff_max;
+    if (F <= 0) F = 32;
+    const int mD = m->kv_rank + (m->n_rot > 0 ? m->n_rot : 0);
+    const size_t mla = m->q_rank > 0
+        ? (size_t)m->q_rank + (size_t)nh * m->hk_mla + mD + (size_t)nh * mD
+          + (size_t)nh * m->kv_rank + (size_t)nh * m->hv_mla + 64 : 0;
+    const int ne = m->n_expert > 0 ? m->n_expert : 1;
+    const int nrot = m->n_rot > 0 ? m->n_rot : hd;
+    const int QW = m->q_gate ? 2 * A : A;
+    const int val = m->nv * m->d_state, cd = 2 * m->nk * m->d_state + val;
+    int big = E > A ? E : A;
+    if (F > big) big = F;
+    if (val > big) big = val;
+    if (m->q_rank > big) big = m->q_rank;
+    if (nh * m->hv_mla > big) big = nh * m->hv_mla;
+    if (m->kv_rank > big) big = m->kv_rank;
+    const float *S0 = NULL, *C0 = NULL;
+    for (int L = 0; L < m->n_layer; L++)
+        if (m->layers[L].kind == 1 && K > 1) {
+            if (!Sset || !Cset) return -1;
+            S0 = Sset[0]; C0 = Cset[0];
+        }
+    rc_init();
+    const size_t wkn = (size_t)cd * 2 + (size_t)val * 2 + (size_t)A + 64;
+    const size_t per = (size_t)E * 4 + (size_t)QW + (size_t)A + (size_t)KV * 2 + (size_t)F * 3
+                     + (size_t)ne + 8 + wkn + mla + 64;
+    float *buf = (float *)_mm_malloc(sizeof(float) * (per * (size_t)K + (size_t)E + (size_t)ne + 64), 32);
+    dk_tok *tk = (dk_tok *)malloc(sizeof(dk_tok) * (size_t)K);
+    qvec qv[NK_MAX], qv2[NK_MAX];
+    int ok = buf != NULL && tk != NULL;
+    memset(qv, 0, sizeof qv); memset(qv2, 0, sizeof qv2);
+    for (int j = 0; j < K; j++) {
+        ok = qvec_alloc(&qv[j], big) && ok;
+        ok = qvec_alloc(&qv2[j], big) && ok;
+    }
+    int rc = ok ? 0 : -2;
+    float *xs = NULL, *sel = NULL;
+    if (ok) {
+        float *p = buf;
+        for (int j = 0; j < K; j++) {
+            dk_tok *t = &tk[j];
+            t->h = p; p += E; t->x = p; p += E; t->tmp = p; p += E; t->ao = p; p += E;
+            t->q = p; p += QW; t->att = p; p += A; t->k = p; p += KV; t->v = p; p += KV;
+            t->fg = p; p += F; t->fu = p; p += F; t->fa = p; p += F;
+            t->probs = p; p += ne + 8;
+            t->wk = p; p += wkn;
+            t->mwk = p; p += mla + 64;
+            t->kk = 0;
+            memcpy(t->h, h0 + (size_t)j * E, sizeof(float) * (size_t)E);
+            if (used) used[j] = 0;
+        }
+        xs = p; p += E; sel = p;
+    }
+    const float rsc = m->resid_scale != 0.0f ? m->resid_scale : 1.0f;
+    const float *xin[NK_MAX];
+    float *yv[GX_MAX * NK_MAX];
+
+    for (int L = 0; L < m->n_layer && rc == 0; L++) {
+        const rc_layer *ly = &m->layers[L];
+        /* experts read ahead from the drive, for each token as one token does */
+        if (g_look_depth > 0 && L + g_look_depth < m->n_layer) {
+            const rc_layer *fwd = &m->layers[L + g_look_depth];
+            if (fwd->xc && fwd->router) {
+                int32_t named[64];
+                const int kn = g_look_k > ne ? ne : g_look_k;
+                for (int j = 0; j < K; j++) {
+                    look_ahead(m, fwd, tk[j].h, xs, sel, kn, named, pos + j, L, NULL, &qv[0]);
+                    xc_read_ahead((rc_xc *)fwd->xc, named, kn, 0);
+                }
+            }
+        }
+        if (g_look_near > 0 && g_look_depth != 1 && L + 1 < m->n_layer) {
+            const rc_layer *fwd = &m->layers[L + 1];
+            if (fwd->xc && fwd->router) {
+                int32_t named[64];
+                const int kn = g_look_near > ne ? ne : g_look_near;
+                for (int j = 0; j < K; j++) {
+                    look_ahead(m, fwd, tk[j].h, xs, sel, kn, named, pos + j, L, NULL, &qv[0]);
+                    xc_read_ahead((rc_xc *)fwd->xc, named, kn, 0);
+                }
+            }
+        }
+        for (int j = 0; j < K; j++) {
+            rms_norm(tk[j].h, ly->attn_norm, E, m->eps, tk[j].x);
+            xin[j] = tk[j].x;
+        }
+        if (ly->kind == 1) {
+            /* delta net: wk is [qkv | cv | z | o], as in delta_layer */
+            const int nv = m->nv;
+            const int n = ly->al ? 4 : 3;
+            const int ty[4] = { ly->tq, ly->tz, ly->tba, ly->tal };
+            const uint8_t *const ws[4] = { ly->q, ly->z, ly->ba, ly->al };
+            const int64_t rows[4] = { cd, val, ly->al ? nv : 2 * nv, nv };
+            for (int j = 0; j < K; j++) {
+                yv[0 * K + j] = tk[j].wk; yv[1 * K + j] = tk[j].wk + (size_t)cd * 2;
+                yv[2 * K + j] = tk[j].ba; yv[3 * K + j] = tk[j].ba + nv;
+            }
+            rc = gemv_k(n, ty, ws, rows, K, yv, E, xin, qv, qv2);
+            if (rc) break;
+            const size_t offS = S0 ? (size_t)(ly->S - S0) : 0;
+            const size_t offC = C0 ? (size_t)(ly->conv_state - C0) : 0;
+            for (int j = 0; j < K; j++) {
+                if (j == 0) delta_mid(m, ly, tk[j].wk, tk[j].ba, NULL, NULL, NULL, NULL);
+                else delta_mid(m, ly, tk[j].wk, tk[j].ba, Cset[j - 1] + offC, Cset[j] + offC,
+                               Sset[j - 1] + offS, Sset[j] + offS);
+                xin[j] = tk[j].wk + (size_t)cd * 2 + val;
+                yv[j] = tk[j].ao;
+            }
+            rc = gemv_k1(ly->tso, ly->so, E, K, yv, val, xin, qv, qv2);
+            if (rc) break;
+            for (int j = 0; j < K; j++) {
+                float *h = tk[j].h; const float *ao = tk[j].ao;
+                for (int i = 0; i < E; i++) h[i] += rsc * ao[i];
+            }
+        } else if (ly->kind == 2) {
+            /* latent attention: mwk is [qr | q | kvp | Q | mix | att], as in mla_layer */
+            const int QR = m->q_rank, KR = m->kv_rank, hk = m->hk_mla, hv = m->hv_mla;
+            const int D = KR + m->n_rot;
+            {
+                const int ty[2] = { ly->tqa, ly->tkva };
+                const uint8_t *const ws[2] = { ly->qa, ly->kva };
+                const int64_t rows[2] = { QR, D };
+                for (int j = 0; j < K; j++) {
+                    yv[0 * K + j] = tk[j].mwk;
+                    yv[1 * K + j] = tk[j].mwk + QR + (size_t)nh * hk;
+                }
+                rc = gemv_k(2, ty, ws, rows, K, yv, E, xin, qv, qv2);
+                if (rc) break;
+            }
+            for (int j = 0; j < K; j++) {
+                rms_norm(tk[j].mwk, ly->qa_norm, QR, m->eps, tk[j].mwk);
+                xin[j] = tk[j].mwk; yv[j] = tk[j].mwk + QR;
+            }
+            rc = gemv_k1(ly->tqb, ly->qb, (int64_t)nh * hk, K, yv, QR, xin, qv, qv2);
+            for (int j = 0; j < K && rc == 0; j++) {
+                const int64_t pj = pos + j;
+                rc = mla_mid(m, ly, pj, m->cos + pj * (nrot / 2), m->sin + pj * (nrot / 2),
+                             tk[j].mwk, &qv[0]);
+                xin[j] = tk[j].mwk + QR + (size_t)nh * hk + D + (size_t)nh * D + (size_t)nh * KR;
+                yv[j] = tk[j].ao;
+            }
+            if (!rc) rc = gemv_k1b(ly->to, ly->o, E, ly->bo, K, yv, (int64_t)nh * hv, xin, qv, qv2);
+            if (rc) break;
+            for (int j = 0; j < K; j++) {
+                float *h = tk[j].h; const float *ao = tk[j].ao;
+                for (int i = 0; i < E; i++) h[i] += rsc * ao[i];
+            }
+        } else {
+            {
+                const int ty[3] = { ly->tq, ly->tk, ly->tv };
+                const uint8_t *const ws[3] = { ly->q, ly->k, ly->v };
+                const int64_t rows[3] = { QW, KV, KV };
+                const float *const bs[3] = { ly->bq, ly->bk, ly->bv };
+                for (int j = 0; j < K; j++) {
+                    yv[0 * K + j] = tk[j].q; yv[1 * K + j] = tk[j].k; yv[2 * K + j] = tk[j].v;
+                }
+                rc = gemv_kb(3, ty, ws, rows, bs, K, yv, E, xin, qv, qv2);
+                if (rc) break;
+            }
+            for (int j = 0; j < K && rc == 0; j++) {
+                const int64_t pj = pos + j;
+                float *q = tk[j].q, *k = tk[j].k, *v = tk[j].v, *att = tk[j].att, *wk = tk[j].wk;
+                const float *c = m->cos + pj * (nrot / 2), *s = m->sin + pj * (nrot / 2);
+                const float *lc = ly->cos ? ly->cos + pj * (nrot / 2) : c;
+                const float *ls = ly->sin ? ly->sin + pj * (nrot / 2) : s;
+                if (m->q_gate) {             /* per head: [q | gate] -> q packed, gate kept */
+                    for (int i = 0; i < nh; i++) {
+                        memcpy(wk + i * hd, q + (size_t)i * 2 * hd + hd, sizeof(float) * hd);
+                        memmove(q + i * hd, q + (size_t)i * 2 * hd, sizeof(float) * hd);
+                    }
+                }
+                for (int i = 0; i < nh; i++) {
+                    if (ly->q_norm) rms_norm(q + i * hd, ly->q_norm, hd, m->eps, q + i * hd);
+                    rope1(q + i * hd, nrot, lc, ls, m->rope_pairs);
+                }
+                if (ly->q_mul != 0.0f)
+                    for (int i = 0; i < A; i++) q[i] *= ly->q_mul;
+                for (int i = 0; i < nkv; i++) {
+                    if (ly->k_norm) rms_norm(k + i * hd, ly->k_norm, hd, m->eps, k + i * hd);
+                    rope1(k + i * hd, nrot, lc, ls, m->rope_pairs);
+                }
+                rc_quant_rows(k, nkv, hd, ly->kq + pj * nkv * hd, ly->ks + pj * nkv);
+                rc_quant_rows(v, nkv, hd, ly->vq + pj * nkv * hd, ly->vs + pj * nkv);
+                rc = attn_impl(q, ly->kq, ly->ks, ly->vq, ly->vs, pj, 1, nh, nkv, hd,
+                               m->attn_scale != 0.0f ? m->attn_scale : 1.0f / sqrtf((float)hd),
+                               ly->window, ly->sinks, att);
+                if (rc) break;
+                if (m->q_gate)
+                    for (int i = 0; i < A; i++) att[i] *= 1.0f / (1.0f + fexpf(-wk[i]));
+            }
+            if (rc) break;
+            if (ly->ag) {                    /* q is free by now: the gate goes there */
+                for (int j = 0; j < K; j++) yv[j] = tk[j].q;
+                rc = gemv_k1(ly->tag, ly->ag, A, K, yv, E, xin, qv, qv2);
+                if (rc) break;
+                for (int j = 0; j < K; j++) {
+                    float *att = tk[j].att; const float *q = tk[j].q;
+                    for (int i = 0; i < A; i++) att[i] *= 1.0f / (1.0f + fexpf(-q[i]));
+                }
+            }
+            for (int j = 0; j < K; j++) { xin[j] = tk[j].att; yv[j] = tk[j].ao; }
+            rc = gemv_k1b(ly->to, ly->o, E, ly->bo, K, yv, A, xin, qv, qv2);
+            if (rc) break;
+            for (int j = 0; j < K; j++) {
+                float *h = tk[j].h, *ao = tk[j].ao;
+                if (ly->post_attn)
+                    rms_norm(ao, ly->post_attn, E, ly->post_eps > 0 ? ly->post_eps : m->eps, ao);
+                for (int i = 0; i < E; i++) h[i] += rsc * ao[i];
+            }
+        }
+
+        /* ---- the feed-forward */
+        for (int j = 0; j < K; j++) {
+            rms_norm(tk[j].h, ly->ffn_norm, E, m->eps, tk[j].x);
+            xin[j] = tk[j].x;
+        }
+        if (!ly->router) {
+            const int nf = ly->n_ff_l > 0 ? ly->n_ff_l : m->n_ff;
+            const int ty[2] = { ly->tg, ly->tu };
+            const uint8_t *const ws[2] = { ly->g, ly->u };
+            const int64_t rows[2] = { nf, nf };
+            for (int j = 0; j < K; j++) { yv[0 * K + j] = tk[j].fg; yv[1 * K + j] = tk[j].fu; }
+            rc = gemv_k(2, ty, ws, rows, K, yv, E, xin, qv, qv2);
+            if (rc) break;
+            for (int j = 0; j < K; j++) {
+                const float *fg = tk[j].fg, *fu = tk[j].fu;
+                float *fa = tk[j].fa;
+                for (int i = 0; i < nf; i++) fa[i] = act_glu(m->act, fg[i], fu[i]);
+                xin[j] = fa; yv[j] = tk[j].tmp;
+            }
+            rc = gemv_k1(ly->td, ly->d, E, K, yv, nf, xin, qv, qv2);
+            if (rc) break;
+        } else {
+            const float *rin[NK_MAX];
+            float *rout[NK_MAX];
+            for (int j = 0; j < K; j++) { rin[j] = tk[j].x; rout[j] = tk[j].probs; }
+            rdk_ctx rk = { ly->router, rin, rout, E, K };
+            rc_pfor(ne, (int64_t)ne * E >= 65536 ? 8 : ne, rdk_run, &rk);
+            for (int j = 0; j < K; j++) {
+                tk[j].kk = route_any(m, ly, tk[j].probs, pos + j, L, tk[j].ex, tk[j].wts);
+                if (used) used[j] += tk[j].kk;
+            }
+            /* the experts a token at a time, in order: two tokens rarely pick
+             * the same ones, and under a RAM limit one token's may have to
+             * make room for the next one's */
+            for (int j = 0; j < K && rc == 0; j++)
+                rc = experts_any(m, ly, tk[j].x, tk[j].ex, tk[j].wts, tk[j].kk, tk[j].tmp, NULL);
+            if (rc) break;
+            if (ly->sg) {                    /* shared expert: always on, with its own gate */
+                const int fs = m->n_ff_sh;
+                const int ty[2] = { ly->tsg, ly->tsu };
+                const uint8_t *const ws[2] = { ly->sg, ly->su };
+                const int64_t rows[2] = { fs, fs };
+                for (int j = 0; j < K; j++) { yv[0 * K + j] = tk[j].fg; yv[1 * K + j] = tk[j].fu; }
+                rc = gemv_k(2, ty, ws, rows, K, yv, E, xin, qv, qv2);
+                if (rc) break;
+                for (int j = 0; j < K; j++) {
+                    const float *fg = tk[j].fg, *fu = tk[j].fu;
+                    float *fa = tk[j].fa;
+                    for (int i = 0; i < fs; i++) fa[i] = siluf(fg[i]) * fu[i];
+                    rin[j] = fa; yv[j] = tk[j].ao;
+                }
+                rc = gemv_k1(ly->tsd, ly->sd, E, K, yv, fs, rin, qv, qv2);
+                if (rc) break;
+                for (int j = 0; j < K; j++) {
+                    const float *x = tk[j].x, *ao = tk[j].ao;
+                    float *tmp = tk[j].tmp;
+                    const float gsh = ly->sh_gate
+                        ? 1.0f / (1.0f + expf(-dotf(ly->sh_gate, x, E))) : 1.0f;
+                    for (int i = 0; i < E; i++) tmp[i] += gsh * ao[i];
+                }
+            }
+        }
+        for (int j = 0; j < K; j++) {
+            float *h = tk[j].h, *tmp = tk[j].tmp;
+            if (ly->post_ffn)
+                rms_norm(tmp, ly->post_ffn, E, ly->post_eps > 0 ? ly->post_eps : m->eps, tmp);
+            for (int i = 0; i < E; i++) h[i] += rsc * tmp[i];
+        }
+    }
+    if (rc == 0 && logits) {
+        for (int j = 0; j < K; j++) {
+            rms_norm(tk[j].h, m->out_norm, E, m->eps, tk[j].x);
+            xin[j] = tk[j].x;
+            yv[j] = logits + (size_t)j * (size_t)m->n_vocab;
+        }
+        rc = gemv_k1(m->t_out, m->out, m->n_vocab, K, yv, E, xin, qv, qv2);
+    }
+    _mm_free(buf); free(tk);
+    for (int j = 0; j < K; j++) { qvec_free(&qv[j]); qvec_free(&qv2[j]); }
     return rc;
 }
 

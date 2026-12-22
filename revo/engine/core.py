@@ -371,6 +371,7 @@ class CoreEngine(Engine):
         self._load_seconds = 0.0
         self.n_ctx = self.want_ctx
         self.drafter = None               # revo.native.draft: guesses tokens ahead
+        self.draft_notes: list[str] = []
         self.draft_stats = {"passes": 0, "plain": 0, "proposed": 0, "accepted": 0}
 
     # -- lifecycle ---------------------------------------------------------
@@ -420,31 +421,39 @@ class CoreEngine(Engine):
             if self.drafter is not None:
                 from ..native import draft
                 n = draft.ahead(self.cfg)
-                on_log(f"drafting with the model's {self.drafter.name} "
-                       f"({Path(str(getattr(self.drafter, 'path', ''))).name}): "
+                on_log(f"drafting with {self.drafter.describe()}: "
                        + (f"{n} token{'s' if n != 1 else ''} ahead" if n
                           else "as many tokens ahead as pays, found while running")
                        + f", {self.drafter.ram_bytes / (1 << 20):.0f} MB more memory; "
                        f"every token is still the model's own choice")
+            for note in self.draft_notes:
+                on_log(f"drafting: {note}")
 
     def _start_drafter(self) -> None:
         """Use the model's drafter when it has one and can check several
         tokens in one pass. Any failure leaves plain decoding."""
         from ..native import draft
         self.drafter = None
+        self.draft_notes = []
         m = self.model
         if m is None or not draft.enabled(self.cfg) or not hasattr(m, "make_drafter"):
             return
+        small, why = draft.find_draft_model(self.cfg)
         try:
-            self.drafter = m.make_drafter()
-        except Exception:
+            self.drafter = m.make_drafter(draft_model=small, lookup=draft.lookup_enabled(),
+                                          threads=draft.draft_threads(self.cfg))
+        except Exception as e:
             self.drafter = None
+            why = why or f"no drafter could be set up ({e})"
+        # worth a line: a drafter that was asked for and is not there
+        self.draft_notes = ([why] if why else []) + [
+            n for n in getattr(m, "draft_notes", []) if "no draft head" not in n]
 
     def _speculator(self):
         """A Speculator for one reply, or None for plain decoding."""
         from ..native import draft
         m = self.model
-        if self.drafter is None or not draft.enabled(self.cfg) or m.multi_max() < 2:
+        if self.drafter is None or not draft.enabled(self.cfg) or not m.can_multi():
             return None
         n = draft.ahead(self.cfg)
         spec = getattr(self, "_spec", None)
@@ -1005,6 +1014,11 @@ class CoreEngine(Engine):
                     hot0 = self.guard.paused_seconds
                     logits, reused = self._read(
                         ids, report=lambda p: put("progress", p), cancel=cancel)
+                    if spec is not None and len(self._cached) == self.model.pos:
+                        # a drafter that works from the conversation (looking
+                        # back in it, or a small model reading along) is told
+                        # all of it; a small model reads the prompt here
+                        spec.sync(self._cached)
                     # time spent waiting to cool is not reading time
                     t_read = max(0.0, time.perf_counter() - t0
                                  - (self.guard.paused_seconds - hot0))
