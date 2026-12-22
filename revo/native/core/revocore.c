@@ -1536,6 +1536,15 @@ static int gemv_any(int type, const uint8_t *w, int64_t rows, int64_t cols,
     return 0;
 }
 
+/* NemoChonk's activation: the square of what is above zero, after a soft
+ * cap at `lim` (lim * tanh(u / lim)). No gate. */
+static float g_relu_clamp = 16.0f;
+static inline float relu_sq(float u, float lim) {
+    if (!(u > 0.0f)) return 0.0f;
+    if (lim > 0.0f) u = lim * tanhf(u / lim);
+    return u * u;
+}
+
 static inline float act_glu(int act, float g, float u) {
     if (act == 1) {                       /* gpt-oss: clamped, sharper gate */
         const float x = g < 7.0f ? g : 7.0f;
@@ -1580,6 +1589,12 @@ static void ma_up(void *p, int64_t lo, int64_t hi) {
     const ma_ctx *c = (const ma_ctx *)p;
     for (int64_t j = lo; j < hi; j++) {
         const int64_t e = j / c->n_ff, r = j % c->n_ff, E = c->ei[e];
+        if (c->act == 3) {                /* no gate: up, squared ReLU, down */
+            float u1 = row_dot_any(c->tu, c->wu + (E * c->per + r) * c->urow, c->n_embd, c->qu);
+            if (c->bu) u1 += c->bu[E * c->n_ff + r];
+            c->h[j] = relu_sq(u1, g_relu_clamp);
+            continue;
+        }
         float g = row_dot_any(c->tg, c->wg + (E * c->per + r) * c->grow, c->n_embd, c->qg);
         float u = row_dot_any(c->tu, c->wu + (E * c->per + r) * c->urow, c->n_embd, c->qu);
         if (c->bg) g += c->bg[E * c->n_ff + r];
@@ -2357,6 +2372,22 @@ typedef struct {
     const uint8_t *ag;
     int32_t tag;
     float post_eps;
+    /* NemoChonk (Mistral 5 Nano). Streams again, but mixed plainly: a
+     * sub-block reads sum_s read[s] * R_s (then the norm), and writes back
+     * R = mix R + write (x) out, mix being [streams, streams]. ha_*: around
+     * attention, hf_*: around the feed-forward, hm_read: what the router and
+     * the experts read, taken before attention runs.
+     * Its experts work on a narrow copy of that: ld [lat, n_embd] takes it
+     * down, the chosen experts (u: [n_ff, lat], d: [lat, n_ff], no gate) add
+     * up, routed_norm norms the sum and lu [n_embd, lat] brings it back.
+     * A delta-net layer here is kind 3 (see nemo_delta): q, k, v, o are its
+     * four matrices, z its output gate, ba beta and al alpha. */
+    const float *ha_read, *ha_write, *ha_mix;
+    const float *hf_read, *hf_write, *hf_mix;
+    const float *hm_read;
+    const float *pre_exp_norm, *routed_norm;
+    const uint8_t *ld, *lu;
+    int32_t tld, tlu;
 } rc_layer;
 
 typedef struct {
@@ -2389,6 +2420,16 @@ typedef struct {
     const uint8_t *ohd, *ohu;       /* the mix before the vocabulary: [rank, streams * n_embd], back */
     const float *ohn;
     const float *ple_emb;           /* [ple_dim] for this token, or NULL */
+    /* NemoChonk: nemo = 1 sends a token through nemo_decode. lat: width the
+     * experts work at; dv: width of a delta-net head's value (its key is
+     * d_state wide); n_rep: key/value pairs a token writes per head;
+     * bias_logit: the router's bias is added to the raw score, not to its
+     * sigmoid; decay_min < 0: the decay's exponent is kept above it;
+     * head_read: [streams], the read before the vocabulary. hc = streams. */
+    int32_t nemo, lat, dv, n_rep;
+    int32_t bias_logit, pad7;
+    float relu_clamp, decay_min;
+    const float *head_read;
 } rc_model;
 
 #ifdef RC_AVX2
@@ -2639,6 +2680,7 @@ static int xc_read_direct(int file, int64_t off, uint8_t *dst, int64_t len) {
 
 static int xc_read(int file, int64_t off, uint8_t *dst, int64_t len) {
     if (file < 0 || file >= xc_n_files || !xc_open_[file]) return -1;
+    if (len <= 0) return 0;
     if (xc_is_direct[file]) return xc_read_direct(file, off, dst, len);
     int64_t done = 0;
     while (done < len) {
@@ -3519,6 +3561,38 @@ static void hc_add(const rc_model *m, float *R, const float *v, const float *inj
     }
 }
 
+/* NemoChonk: one input out of the streams R [streams][n_embd]:
+ *   out = rms_norm(sum_s w[s] * R_s) * norm */
+static void nemo_read(const rc_model *m, const float *R, const float *w,
+                      const float *norm, float *out) {
+    const int E = m->n_embd;
+    for (int j = 0; j < E; j++) out[j] = w[0] * R[j];
+    for (int s = 1; s < m->hc; s++) {
+        const float *Rs = R + (size_t)s * E;
+        const float ws = w[s];
+        for (int j = 0; j < E; j++) out[j] += ws * Rs[j];
+    }
+    rms_norm(out, norm, E, m->eps, out);
+}
+
+/* and a sub-block's output put back: R_i = sum_k mix[i][k] R_k + w[i] * v.
+ * tmp: streams * n_embd floats. */
+static void nemo_write(const rc_model *m, float *R, const float *mix, const float *w,
+                       const float *v, float *tmp) {
+    const int E = m->n_embd, H = m->hc;
+    for (int i = 0; i < H; i++) {
+        float *t = tmp + (size_t)i * E;
+        const float wi = w[i];
+        for (int j = 0; j < E; j++) t[j] = wi * v[j];
+        for (int k = 0; k < H; k++) {
+            const float a = mix[i * H + k];
+            const float *Rk = R + (size_t)k * E;
+            for (int j = 0; j < E; j++) t[j] += a * Rk[j];
+        }
+    }
+    memcpy(R, tmp, sizeof(float) * (size_t)H * E);
+}
+
 /* Qwen4's embedding of the last few tokens taken together. m->ple_emb holds
  * rows of a very large table picked by hashing the current token with the
  * one or two before it. Per stream s:
@@ -3582,13 +3656,16 @@ static void look_ahead(const rc_model *m, const rc_layer *ly, const float *h,
                        float *xn, float *scores, int k, int32_t *out,
                        int64_t pos, int from, float *hcw, qvec *qv) {
     const int E = m->n_embd, ne = m->n_expert;
-    if (m->hc) {
+    if (m->nemo) nemo_read(m, h, ly->hm_read, ly->pre_exp_norm, xn);
+    else if (m->hc) {
         if (hc_mix(m, h, ly->hfn, ly->thfd, ly->hfd, m->hc_rank + m->hc,
                    ly->thfu, ly->hfu, hcw, xn, NULL, qv)) memset(xn, 0, sizeof(float) * (size_t)E);
     } else
     rms_norm(h, ly->ffn_norm, E, m->eps, xn);
     router_dots(ly->router, xn, ne, E, scores);
     for (int e = 0; e < ne; e++) {
+        if (m->nemo && !m->bias_logit)    /* its bias joins the sigmoid, as when choosing */
+            scores[e] = 1.0f / (1.0f + expf(-scores[e]));
         scores[e] = scores[e]
                   + (ly->b_router ? ly->b_router[e] : 0.0f)
                   + (ly->probs_b ? ly->probs_b[e] : 0.0f);
@@ -3638,8 +3715,249 @@ RC_API void rc_look_stats(int on, int64_t *out) {
     g_look_stats = on;
 }
 
+/* ----------------------------------------- NemoChonk (Mistral 5 Nano) */
+
+/* One token through one of its delta-net layers. As delta_layer, with these
+ * differences: queries, keys and values come from three matrices; a token
+ * writes n_rep key/value pairs per head, one after another, each with its own
+ * beta (the matrix decays before the first only) and is read once, after the
+ * last; a value is dv wide while a key is d_state wide, so a head's matrix is
+ * [dv, d_state]; and the output gate is applied before the head's norm, whose
+ * weight covers all heads.
+ *   channels: q [h, ds] | k [n_rep, h, ds] | v [n_rep, h, dv]
+ * x: the normed input [n_embd]. out: [n_embd]. wk: 2 * cd + 2 * h * dv. */
+typedef struct { const rc_model *m; const rc_layer *ly; const float *cv, *z, *ba, *al;
+                 float *o; } nd_ctx;
+static void nd_heads(void *p, int64_t lo, int64_t hi) {
+    const nd_ctx *x = (const nd_ctx *)p;
+    const rc_model *m = x->m;
+    const rc_layer *ly = x->ly;
+    const int h = m->nk, ds = m->d_state, dv = m->dv, r = m->n_rep;
+    const int QD = h * ds, KD = QD * r;
+    const float oscale = 1.0f / sqrtf((float)ds);
+    for (int64_t hh = lo; hh < hi; hh++) {
+        const float al = x->al[hh] + ly->ssm_dt[hh];
+        float gexp = (al > 20.0f ? al : log1pf(expf(al))) * ly->ssm_a[hh];
+        if (m->decay_min < 0.0f) gexp = gexp < m->decay_min ? m->decay_min : (gexp > 0.0f ? 0.0f : gexp);
+        const float decay = expf(gexp);
+        float *M = ly->S + (size_t)hh * dv * ds, *oh = x->o + hh * dv;
+        const float *qh = x->cv + hh * ds;
+        for (int s = 0; s < r; s++) {
+            const float *kh = x->cv + QD + ((size_t)s * h + hh) * ds;
+            const float *vh = x->cv + QD + KD + ((size_t)s * h + hh) * dv;
+            const float beta = 1.0f / (1.0f + expf(-x->ba[s * h + hh]));
+            for (int j = 0; j < dv; j++) {
+                float *Mj = M + (size_t)j * ds;
+                if (s == 0) for (int i = 0; i < ds; i++) Mj[i] *= decay;
+                const float d = (vh[j] - dotf(Mj, kh, ds)) * beta;
+                for (int i = 0; i < ds; i++) Mj[i] += d * kh[i];
+            }
+        }
+        float ss = 0.0f;
+        for (int j = 0; j < dv; j++) {
+            oh[j] = dotf(M + (size_t)j * ds, qh, ds) * oscale * siluf(x->z[hh * dv + j]);
+            ss += oh[j] * oh[j];
+        }
+        const float sc = 1.0f / sqrtf(ss / (float)dv + m->eps);
+        for (int j = 0; j < dv; j++) oh[j] = oh[j] * sc * ly->ssm_norm[hh * dv + j];
+    }
+}
+
+static int nemo_delta(const rc_model *m, const rc_layer *ly, const float *x,
+                      float *out, float *wk, qvec *qv) {
+    const int E = m->n_embd, h = m->nk, ds = m->d_state, dv = m->dv, r = m->n_rep;
+    const int QD = h * ds, KD = QD * r, VD = h * dv * r, cd = QD + KD + VD, val = h * dv;
+    float *qkv = wk, *cv = qkv + cd, *z = cv + cd, *o = z + val;
+    float ba[256 * 8], al[256];
+    int rc = gemv_any(ly->tq, ly->q, QD, E, x, NULL, qkv, qv);
+    if (!rc) rc = gemv_any(ly->tk, ly->k, KD, E, x, NULL, qkv + QD, qv);
+    if (!rc) rc = gemv_any(ly->tv, ly->v, VD, E, x, NULL, qkv + QD + KD, qv);
+    if (!rc) rc = gemv_any(ly->tz, ly->z, val, E, x, NULL, z, qv);
+    if (!rc) rc = gemv_any(ly->tba, ly->ba, (int64_t)h * r, E, x, NULL, ba, qv);
+    if (!rc) rc = gemv_any(ly->tal, ly->al, h, E, x, NULL, al, qv);
+    if (rc) return rc;
+    dl_ctx dc = { m, ly, qkv, z, ba, cv, o };     /* the same short convolution */
+    rc_pfor(cd, 512, dl_conv, &dc);
+    for (int g = 0; g < h * (1 + r); g++) {        /* unit-length queries and keys */
+        float *p = cv + (size_t)g * ds, ss = 0.0f;
+        for (int j = 0; j < ds; j++) ss += p[j] * p[j];
+        const float sc = 1.0f / sqrtf(ss + 1e-6f);
+        for (int j = 0; j < ds; j++) p[j] *= sc;
+    }
+    nd_ctx nc = { m, ly, cv, z, ba, al, o };
+    rc_pfor(h, 1, nd_heads, &nc);
+    return gemv_any(ly->to, ly->o, E, val, o, NULL, out, qv);
+}
+
+/* One token through the whole model. h0: its embedding [n_embd] (not
+ * changed). The layer, in the order things happen:
+ *   x      = read(ha)                       what attention sees
+ *   routed = read(hm), if the layer has experts   (before attention writes)
+ *   write(ha, delta-net or attention of x)
+ *   -- a layer may stop here: some have no feed-forward at all --
+ *   x      = read(hf)
+ *   plain:   out = down . act(up . x)
+ *   experts: scores = sigmoid(router . routed); the n_used best by score +
+ *            bias are chosen and weighed by their bare score, normed, scaled;
+ *            lat = ld . routed; lat' = sum_e w_e down_e . act(up_e . lat);
+ *            out = down_sh . act(up_sh . x) + lu . norm(lat')
+ *   write(hf, out)
+ * The attention layers have 16 query heads on one key/value head and no
+ * position encoding (the delta-net layers carry the order). Their "indexer"
+ * is not built: see FastModel, the context stops where it would begin. */
+static int nemo_decode(const rc_model *m, const float *h0, int64_t pos, float *logits,
+                       int32_t *used) {
+    const int E = m->n_embd, H = m->hc, hd = m->hd, nh = m->n_head, nkv = m->n_kv;
+    const int A = nh * hd, KV = nkv * hd, Lat = m->lat > 0 ? m->lat : 1;
+    const int ne = m->n_expert > 0 ? m->n_expert : 1;
+    const int hg = m->nk, ds = m->d_state, dv = m->dv, r = m->n_rep;
+    const int val = hg * dv, cd = hg * (ds + r * (ds + dv));
+    if (H < 1 || H > 8 || hg < 0 || hg > 256 || r < 1 || r > 8 || ds < 0 || dv < 0 ||
+        m->d_conv < 2 || nkv < 1 || !m->head_read) return -1;
+    int F = m->n_ff > m->n_ff_sh ? m->n_ff : m->n_ff_sh;
+    if (m->n_ff_max > F) F = m->n_ff_max;
+    if (F <= 0) F = 32;
+    int big = E > A ? E : A;
+    if (F > big) big = F;
+    if (val > big) big = val;
+    if (Lat > big) big = Lat;
+    rc_init();
+    g_relu_clamp = m->relu_clamp;
+    const size_t HE = (size_t)H * E;
+    float *R = (float *)_mm_malloc(sizeof(float) * (HE * 2 + (size_t)E * 4 + (size_t)A * 2
+        + (size_t)KV * 2 + (size_t)F * 2 + (size_t)ne * 2 + (size_t)Lat * 2
+        + (size_t)cd * 2 + (size_t)val * 2 + 512), 32);
+    qvec qv;
+    int ok = qvec_alloc(&qv, big);
+    if (!R || !ok) { _mm_free(R); qvec_free(&qv); return -2; }
+    float *Rt = R + HE, *x = Rt + HE, *routed = x + E, *ao = routed + E, *tmp = ao + E;
+    float *q = tmp + E, *att = q + A, *k = att + A, *v = k + KV;
+    float *fu = v + KV, *fa = fu + F, *probs = fa + F, *sel = probs + ne + 8;
+    float *lat = sel + ne + 8, *lo = lat + Lat, *wk = lo + Lat + 16;
+    for (int s = 0; s < H; s++) memcpy(R + (size_t)s * E, h0, sizeof(float) * (size_t)E);
+    float wts[64];
+    int32_t ex[64];
+    int n_run = 0, rc = 0;
+    double t0_ = rc_now();
+    for (int L = 0; L < m->n_layer && rc == 0; L++) {
+        const rc_layer *ly = &m->layers[L];
+        for (int pass = 0; pass < 2; pass++) {     /* experts read ahead from the drive */
+            const int d = pass ? 1 : g_look_depth;
+            const int kn0 = pass ? g_look_near : g_look_k;
+            if (d < 1 || kn0 < 1 || (pass && g_look_depth == 1) || L + d >= m->n_layer) continue;
+            const rc_layer *fwd = &m->layers[L + d];
+            if (fwd->xc && fwd->router) {
+                int32_t named[64];
+                const int kn = kn0 > ne ? ne : kn0;
+                look_ahead(m, fwd, R, x, probs, kn, named, pos, L, NULL, &qv);
+                xc_read_ahead((rc_xc *)fwd->xc, named, kn, 0);
+            }
+        }
+        PROF(3);
+        nemo_read(m, R, ly->ha_read, ly->attn_norm, x);
+        if (ly->router) nemo_read(m, R, ly->hm_read, ly->pre_exp_norm, routed);
+        PROF(6);
+        if (ly->kind == 3) {
+            rc = nemo_delta(m, ly, x, ao, wk, &qv);
+            if (rc) break;
+        } else {
+            rc = gemv_any(ly->tq, ly->q, A, E, x, NULL, q, &qv);
+            if (!rc) rc = gemv_any(ly->tk, ly->k, KV, E, x, NULL, k, &qv);
+            if (!rc) rc = gemv_any(ly->tv, ly->v, KV, E, x, NULL, v, &qv);
+            if (rc) break;
+            rc_quant_rows(k, nkv, hd, ly->kq + pos * nkv * hd, ly->ks + pos * nkv);
+            rc_quant_rows(v, nkv, hd, ly->vq + pos * nkv * hd, ly->vs + pos * nkv);
+            rc = attn_impl(q, ly->kq, ly->ks, ly->vq, ly->vs, pos, 1, nh, nkv, hd,
+                           1.0f / sqrtf((float)hd), 0, NULL, att);
+            if (!rc) rc = gemv_any(ly->to, ly->o, E, A, att, NULL, ao, &qv);
+            if (rc) break;
+        }
+        nemo_write(m, R, ly->ha_mix, ly->ha_write, ao, Rt);
+        PROF(1);
+        if (!ly->ffn_norm) continue;               /* a layer with attention only */
+        nemo_read(m, R, ly->hf_read, ly->ffn_norm, x);
+        PROF(6);
+        if (!ly->router) {
+            const int nf = ly->n_ff_l;
+            rc = gemv_any(ly->tu, ly->u, nf, E, x, NULL, fu, &qv);
+            if (rc) break;
+            for (int j = 0; j < nf; j++) fa[j] = relu_sq(fu[j], m->relu_clamp);
+            rc = gemv_any(ly->td, ly->d, E, nf, fa, NULL, tmp, &qv);
+            if (rc) break;
+            PROF(4);
+        } else {
+            int kk = m->n_used > 64 ? 64 : m->n_used;
+            if (kk > ne) kk = ne;
+            router_dots(ly->router, routed, ne, E, probs);
+            for (int e = 0; e < ne; e++) {
+                float lg = probs[e];
+                if (g_rt_noise > 0.0f) lg += rt_score(pos, L, e);
+                probs[e] = 1.0f / (1.0f + expf(-lg));
+                sel[e] = (m->bias_logit ? lg : probs[e]) + (ly->probs_b ? ly->probs_b[e] : 0.0f);
+            }
+            for (int j = 0; j < kk; j++) {
+                int best = 0;
+                for (int e = 1; e < ne; e++) if (sel[e] > sel[best]) best = e;
+                ex[j] = best; wts[j] = probs[best];
+                sel[best] = -INFINITY;
+            }
+            if (m->moe_norm) {
+                float t2 = 0.0f;
+                for (int j = 0; j < kk; j++) t2 += wts[j];
+                if (t2 < 6.103515625e-5f) t2 = 6.103515625e-5f;
+                for (int j = 0; j < kk; j++) wts[j] /= t2;
+            }
+            if (m->w_scale != 0.0f)
+                for (int j = 0; j < kk; j++) wts[j] *= m->w_scale;
+            n_run += kk;
+            rc = gemv_any(ly->tld, ly->ld, Lat, E, routed, NULL, lat, &qv);
+            if (rc) break;
+            PROF(0);
+            const uint8_t *eu = ly->u, *ed = ly->d;
+            int32_t sx[64];
+            const int32_t *eex = ex;
+            int ene = ne;
+            if (ly->xc) {
+                rc_xc *xc = (rc_xc *)ly->xc;
+                rc = xc_get(xc, ex, kk, sx);
+                if (rc) break;
+                eu = xc->arena[1]; ed = xc->arena[2];
+                eex = sx; ene = xc->slots;
+                g_pf_skip = 1;
+            }
+            PROF(2);
+            rc = moe_any_per(ly->tu, eu, ly->tu, eu, ly->td, ed, NULL, NULL, NULL,
+                             ene, m->n_ff, Lat, lat, 1, eex, wts, kk, 3, lo, m->n_ff);
+            g_pf_skip = 0;
+            if (rc) break;
+            PROF(4);
+            rms_norm(lo, ly->routed_norm, Lat, m->eps, lo);
+            rc = gemv_any(ly->tlu, ly->lu, E, Lat, lo, NULL, tmp, &qv);
+            if (rc) break;
+            const int fs = m->n_ff_sh;             /* the shared expert, on the feed-forward's own input */
+            rc = gemv_any(ly->tsu, ly->su, fs, E, x, NULL, fu, &qv);
+            if (rc) break;
+            for (int j = 0; j < fs; j++) fa[j] = relu_sq(fu[j], m->relu_clamp);
+            rc = gemv_any(ly->tsd, ly->sd, E, fs, fa, NULL, ao, &qv);
+            if (rc) break;
+            for (int j = 0; j < E; j++) tmp[j] += ao[j];
+        }
+        nemo_write(m, R, ly->hf_mix, ly->hf_write, tmp, Rt);
+        PROF(7);
+    }
+    if (rc == 0 && logits) {
+        nemo_read(m, R, m->head_read, m->out_norm, x);
+        rc = mat_mul(m->t_out, m->out, m->n_vocab, E, x, logits, &qv);
+        PROF(5);
+    }
+    if (used) *used = n_run;
+    _mm_free(R); qvec_free(&qv);
+    return rc;
+}
+
 RC_API int rc_decode_any(const rc_model *m, float *h, int64_t pos, float *logits,
                          int32_t *used) {
+    if (m->nemo) return nemo_decode(m, h, pos, logits, used);
     const int E = m->n_embd, hd = m->hd, nh = m->n_head, nkv = m->n_kv;
     const int A = nh * hd, KV = nkv * hd;
     int F = m->n_ff > m->n_ff_sh ? m->n_ff : m->n_ff_sh;
@@ -4125,7 +4443,7 @@ static int bx_run(const rc_model *m, const rc_layer *ly, const float *X, int T, 
 /* Can rc_prompt_any read prompts for this model? */
 RC_API int rc_prompt_any_ok(const rc_model *m) {
     const int E = m->n_embd;
-    if (m->hc || m->w_in || m->n_layer < 1) return 0;
+    if (m->hc || m->nemo || m->w_in || m->n_layer < 1) return 0;
     for (int L = 0; L < m->n_layer; L++) {
         const rc_layer *ly = &m->layers[L];
         if ((ly->kind != 0 && ly->kind != 1) || ly->post_attn || ly->post_ffn) return 0;

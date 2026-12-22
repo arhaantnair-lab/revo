@@ -76,6 +76,11 @@ _PRE_PATTERNS["tekken"] = (
     r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
     r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+# Mistral 5: the same, but a run of digits is cut into threes counted from
+# its right-hand end ("1234567" -> 1 234 567)
+_PRE_PATTERNS["tekken-num3"] = _PRE_PATTERNS["tekken"].replace(
+    r"|\p{N}|", r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}|")
+assert _PRE_PATTERNS["tekken-num3"] != _PRE_PATTERNS["tekken"]
 _PRE_PATTERNS["seed-coder"] = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1}"
     r"| ?[^\s\p{L}\p{N}\r\n]+|\s*[\r\n]+|\s+(?!\S)|\s+"
@@ -129,6 +134,7 @@ _PRE = {
     "inkling2": _Pre(_PRE_PATTERNS["gpt-4o"], ignore_merges=True),
     "minimax-m2": _Pre(_PRE_PATTERNS["gpt-4o"], nfc=True),
     "tekken": _Pre(_PRE_PATTERNS["tekken"], ignore_merges=True),
+    "tekken-num3": _Pre(_PRE_PATTERNS["tekken-num3"], ignore_merges=True),
     "seed-coder": _Pre(_PRE_PATTERNS["seed-coder"], nfc=True),
     "deepseek-v3": _Pre(*_DEEPSEEK_V3),
     "kimi-k2": _Pre(_KIMI),

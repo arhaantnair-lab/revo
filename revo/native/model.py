@@ -74,9 +74,13 @@ class ModelConfig:
         self.arch = g.arch
         self.n_layer = int(g.kv("block_count"))
         self.n_head = int(g.kv("attention.head_count"))
-        self.n_head_kv = int(g.kv("attention.head_count_kv", self.n_head))
+        # a file may give these two per layer (0 for a layer without that
+        # part): the model-wide number is then the largest
+        per_layer = lambda v: max([int(x) for x in v] or [0]) \
+            if isinstance(v, (list, tuple, np.ndarray)) else int(v or 0)
+        self.n_head_kv = per_layer(g.kv("attention.head_count_kv", self.n_head)) or self.n_head
         self.hidden = int(g.kv("embedding_length"))
-        self.ffn = int(g.kv("feed_forward_length", 0) or 0)
+        self.ffn = per_layer(g.kv("feed_forward_length", 0))
         self.n_ctx_train = int(g.kv("context_length", 32768))
         self.rms_eps = float(g.kv("attention.layer_norm_rms_epsilon", 1e-6))
         self.rope_base = float(g.kv("rope.freq_base", 10000.0))

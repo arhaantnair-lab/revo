@@ -625,7 +625,8 @@ class GpuDecoder:
                                  "path needs all of it in memory")
         for flag, what in (("mla", "latent attention"), ("hc", "Qwen4's streams"),
                            ("gpt_oss", "gpt-oss"), ("gemma", "Gemma"), ("glimmer", "Muse Glimmer"),
-                           ("llama4", "Llama 4"), ("sigmoid_gate", "sigmoid gating"),
+                           ("llama4", "Llama 4"), ("nemo", "Mistral 5 Nano"),
+                           ("sigmoid_gate", "sigmoid gating"),
                            ("granite", "Granite's scales")):
             if g(flag):
                 raise GpuUnavailable(f"{what} is not on the GPU yet")

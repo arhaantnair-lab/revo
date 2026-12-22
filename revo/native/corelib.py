@@ -66,7 +66,12 @@ class RcLayer(ctypes.Structure):
                 ("tpk", ctypes.c_int32), ("tpv", ctypes.c_int32),
                 ("pk", _P), ("pv", _P), ("pnk", _P), ("pnq", _P), ("pnc", _P),
                 ("pconv", _P), ("phist", _P),
-                ("ag", _P), ("tag", ctypes.c_int32), ("post_eps", ctypes.c_float)]
+                ("ag", _P), ("tag", ctypes.c_int32), ("post_eps", ctypes.c_float),
+                ("ha_read", _P), ("ha_write", _P), ("ha_mix", _P),
+                ("hf_read", _P), ("hf_write", _P), ("hf_mix", _P),
+                ("hm_read", _P), ("pre_exp_norm", _P), ("routed_norm", _P),
+                ("ld", _P), ("lu", _P),
+                ("tld", ctypes.c_int32), ("tlu", ctypes.c_int32)]
 
 
 class RcModel(ctypes.Structure):
@@ -94,7 +99,12 @@ class RcModel(ctypes.Structure):
                 ("z_sigmoid", ctypes.c_int32), ("ple_dim", ctypes.c_int32),
                 ("ple_k", ctypes.c_int32), ("ple_dil", ctypes.c_int32),
                 ("t_ohd", ctypes.c_int32), ("t_ohu", ctypes.c_int32),
-                ("ohd", _P), ("ohu", _P), ("ohn", _P), ("ple_emb", _P)]
+                ("ohd", _P), ("ohu", _P), ("ohn", _P), ("ple_emb", _P),
+                ("nemo", ctypes.c_int32), ("lat", ctypes.c_int32),
+                ("dv", ctypes.c_int32), ("n_rep", ctypes.c_int32),
+                ("bias_logit", ctypes.c_int32), ("pad7", ctypes.c_int32),
+                ("relu_clamp", ctypes.c_float), ("decay_min", ctypes.c_float),
+                ("head_read", _P)]
 
 
 _lib: Optional[ctypes.CDLL] = None

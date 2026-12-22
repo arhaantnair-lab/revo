@@ -268,6 +268,11 @@ class GGUFFile:
             # opposite, so a 2-D weight arrives as (in_features, out_features)
             # and is reversed here to the (out, in) that matmul expects.
             dims = tuple(c.u64() for _ in range(ndim))
+            # some converters write every tensor with four dimensions, the
+            # unused ones as 1; the usual form leaves those out
+            if len(dims) == 4:
+                while len(dims) > 1 and dims[-1] == 1:
+                    dims = dims[:-1]
             shape = tuple(reversed(dims))
             ggml_type = c.u32()
             offset = c.u64()

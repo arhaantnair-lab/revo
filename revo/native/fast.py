@@ -35,7 +35,7 @@ from .tokenizer import Tokenizer
 SUPPORTED_ARCH = ("qwen3", "qwen2", "qwen3moe", "gpt-oss", "llama", "qwen3next",
                   "qwen35", "qwen35moe", "granite", "glm-dsa", "deepseek2",
                   "glm4moe", "seed_oss", "mistral3", "gemma3", "phi3", "muse-glimmer",
-                  "llama4", "mistral4", "qwen4exp")
+                  "llama4", "mistral4", "qwen4exp", "nemochonk")
 # latent attention can stretch its position encoding one way only
 _MLA_ROPE = (None, "", "none", "yarn")
 FLOAT_TYPES = (0, 1, 30)             # F32, F16, BF16: multiplied unrounded
@@ -77,7 +77,13 @@ _BLOCK_PARTS = (
     "hc_ffn_up.weight", "hc_attn_down_inject.weight", "hc_ffn_down_inject.weight",
     "attn_qkv_gate.weight", "ssm_beta_alpha.weight", "ple_key.weight",
     "ple_value.weight", "ple_norm_key.weight", "ple_norm_query.weight",
-    "ple_norm_conv.weight", "ple_conv1d.weight")
+    "ple_norm_conv.weight", "ple_conv1d.weight",
+    # NemoChonk (Mistral 5 Nano): streams mixed by small matrices, experts
+    # that work on a narrow copy of the state
+    "hc_attn_mix.weight", "hc_attn_read.weight", "hc_attn_write.weight",
+    "hc_ffn_mix.weight", "hc_ffn_read.weight", "hc_ffn_write.weight",
+    "hc_moe_read.weight", "ssm_a.weight", "ffn_latent_down.weight",
+    "ffn_latent_up.weight", "ffn_pre_exp_norm.weight", "ffn_routed_norm.weight")
 _MLA_MATS = ("attn_q_a", "attn_q_b", "attn_kv_a_mqa", "attn_k_b", "attn_v_b",
              "attn_output")
 _REC_MATS = ("attn_qkv", "attn_gate", "ssm_ba", "ssm_out")
@@ -87,9 +93,18 @@ KNOWN_TENSORS = frozenset(_BLOCK_PARTS + (
     "token_embd.weight", "output.weight", "output_norm.weight",
     "rope_freqs.weight", "rope_factors_long.weight", "rope_factors_short.weight",
     "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight",
-    "per_layer_token_embd.weight"))
+    "per_layer_token_embd.weight", "hc_head_read.weight"))
 _HC_MATS = ("hc_attn_down_inject", "hc_attn_up", "hc_ffn_down_inject", "hc_ffn_up")
 _PLE_TABLE = "per_layer_token_embd.weight"
+# NemoChonk: what the reference fixes rather than reads from the file -- a
+# delta-net head is written three times a token, and its squared-ReLU
+# activation is softly capped at 16
+_NEMO_REP = 3
+_NEMO_CLAMP = 16.0
+_NEMO_VECS = ("ssm_conv1d.weight", "ssm_dt.bias", "ssm_a.weight", "ssm_norm.weight",
+              "hc_attn_mix.weight", "hc_attn_read.weight", "hc_attn_write.weight",
+              "hc_ffn_mix.weight", "hc_ffn_read.weight", "hc_ffn_write.weight",
+              "hc_moe_read.weight", "ffn_pre_exp_norm.weight", "ffn_routed_norm.weight")
 STATE_MAGIC = "revo-kv-2"            # 2: the cache became 16-bit
 
 
@@ -128,7 +143,7 @@ def why_not(g) -> str:
             # longer than that it picks all of them, so the context is
             # capped there instead.
             if int(name.split(".")[1]) >= n_layer or ".nextn." in name or \
-                    (g.arch in ("glm-dsa", "qwen4exp") and ".indexer." in name):
+                    (g.arch in ("glm-dsa", "qwen4exp", "nemochonk") and ".indexer." in name):
                 continue
         if name.endswith("_exps.weight") and t.ggml_type not in corelib.ALL_TYPES \
                 and t.ggml_type not in FLOAT_TYPES:
@@ -153,10 +168,123 @@ def why_not(g) -> str:
         if g.kv("ple.layers") and not g.has(_PLE_TABLE):
             return ("the file with the n-gram embedding table is missing "
                     "(a Qwen4 model is two files and needs both)")
+    if g.arch == "nemochonk":
+        why = _nemo_why_not(g)
+        if why:
+            return why
     hd = int(g.kv("attention.key_length", 0) or 0) or (
         int(g.kv("embedding_length", 0) or 0) // max(1, int(g.kv("attention.head_count", 1) or 1)))
     if not g.kv("attention.key_length_mla") and (hd % 32 or hd > 256):
         return f"its attention heads are {hd} wide, a size with no kernel here"
+    return ""
+
+
+def _nemo_layout(g) -> tuple[dict, list[dict]]:
+    """NemoChonk's sizes, and for each layer what kind it is, read from the
+    settings and from which tensors are there (not from the weights)."""
+    n = lambda k: int(g.kv(k, 0) or 0)
+    d = {"E": n("embedding_length"), "nh": n("attention.head_count"),
+         "hd": n("attention.key_length"), "H": n("hyper_connection.count"),
+         "h": n("ssm.group_count"), "ds": n("ssm.state_size"),
+         "inner": n("ssm.inner_size"), "kc": n("ssm.conv_kernel"),
+         "lat": n("moe_latent_size"), "ne": n("expert_count"), "r": _NEMO_REP,
+         "n_layer": n("block_count") - n("nextn_predict_layers")}
+    d["dv"] = d["inner"] // d["h"] if d["h"] else 0
+    layers = []
+    for L in range(d["n_layer"]):
+        p = f"blk.{L}."
+        rows = lambda nm: int(g.tensors[p + nm].shape[0]) if g.has(p + nm) else 0
+        layers.append({"rec": g.has(p + "ssm_conv1d.weight"),
+                       "moe": g.has(p + "ffn_gate_inp.weight"),
+                       "ff": rows("ffn_up.weight"), "f": rows("ffn_up_shexp.weight")})
+    return d, layers
+
+
+def _nemo_why_not(g) -> str:
+    """Why a NemoChonk file cannot be run ("" when it can): every tensor the
+    layout needs must be there in the shape the engine multiplies it in."""
+    d, layers = _nemo_layout(g)
+    E, nh, hd, H, h, ds, dv, kc, lat, ne, r = (d[k] for k in (
+        "E", "nh", "hd", "H", "h", "ds", "dv", "kc", "lat", "ne", "r"))
+    if not g.has("output_norm.weight") or not g.has("hc_head_read.weight"):
+        return ("this file holds the model's draft head only, not the model "
+                "(the draft head is not used)")
+    if not 1 <= H <= 8:
+        return f"{H} residual streams is not a number this engine handles"
+    if int(g.kv("expert_gating_func", 0) or 0) != 2 or \
+            int(g.kv("expert_shared_count", 0) or 0) != 1:
+        return "its experts are chosen or shared in a way not built here"
+    if str(g.kv("router_bias_space", "")) not in ("score", "logit"):
+        return "its router bias is applied in a way not built here"
+    if int(g.kv("attention.value_length", hd) or hd) != hd or E < 1 or nh < 1:
+        return "its attention heads have keys and values of different widths"
+    if any(ly["rec"] for ly in layers) and (
+            not 1 <= h <= 256 or ds < 1 or kc < 2 or d["inner"] != h * dv or
+            not 1 <= dv <= ds or int(g.kv("ssm.time_step_rank", 0) or 0) != h):
+        return "its delta-net settings are not ones this engine handles"
+    fs = {ly["f"] for ly in layers if ly["moe"]}
+    if len(fs) > 1 or (fs and (lat < 1 or ne < 1 or 0 in fs)):
+        return "its expert layers are not all the same size"
+    f = fs.pop() if fs else 0
+    want: dict[str, tuple] = {"output_norm.weight": (E,), "hc_head_read.weight": (H,)}
+    for L, ly in enumerate(layers):
+        p = f"blk.{L}."
+        want.update({p + "attn_norm.weight": (E,), p + "hc_attn_read.weight": (H,),
+                     p + "hc_attn_write.weight": (H,), p + "hc_attn_mix.weight": (H, H)})
+        if ly["rec"]:
+            want.update({
+                p + "attn_q.weight": (h * ds, E), p + "attn_k.weight": (h * ds * r, E),
+                p + "attn_v.weight": (h * dv * r, E), p + "attn_output.weight": (E, h * dv),
+                p + "attn_gate.weight": (h * dv, E),
+                p + "ssm_conv1d.weight": (h * (ds + r * (ds + dv)), kc),
+                p + "ssm_alpha.weight": (h, E), p + "ssm_beta.weight": (h * r, E),
+                p + "ssm_a.weight": (h,), p + "ssm_dt.bias": (h,),
+                p + "ssm_norm.weight": (h * dv,)})
+        else:                             # every query head on one key/value head
+            want.update({
+                p + "attn_q.weight": (nh * hd, E), p + "attn_k.weight": (hd, E),
+                p + "attn_v.weight": (hd, E), p + "attn_output.weight": (E, nh * hd)})
+        if ly["moe"] or ly["ff"]:
+            want.update({p + "ffn_norm.weight": (E,), p + "hc_ffn_read.weight": (H,),
+                         p + "hc_ffn_write.weight": (H,), p + "hc_ffn_mix.weight": (H, H)})
+        elif g.has(p + "ffn_norm.weight"):
+            return f"{p}ffn_norm is there without a feed-forward to go with it"
+        if ly["moe"]:
+            want.update({
+                p + "hc_moe_read.weight": (H,), p + "ffn_pre_exp_norm.weight": (E,),
+                p + "ffn_gate_inp.weight": (ne, E), p + "exp_probs_b.bias": (ne,),
+                p + "ffn_latent_down.weight": (lat, E), p + "ffn_latent_up.weight": (E, lat),
+                p + "ffn_routed_norm.weight": (lat,),
+                p + "ffn_up_exps.weight": (ne, f, lat), p + "ffn_down_exps.weight": (ne, lat, f),
+                p + "ffn_up_shexp.weight": (f, E), p + "ffn_down_shexp.weight": (E, f)})
+            if ly["ff"]:
+                return f"{p} has both a plain feed-forward and experts"
+        elif ly["ff"]:
+            want.update({p + "ffn_up.weight": (ly["ff"], E), p + "ffn_down.weight": (E, ly["ff"])})
+    for name, shape in want.items():
+        t = g.tensors.get(name)
+        if t is None:
+            return f"the file is missing {name}"
+        if tuple(int(x) for x in t.shape) != shape:
+            return (f"{name} has shape {tuple(t.shape)}, not the {shape} "
+                    f"this layout needs")
+        if len(shape) >= 2 and t.ggml_type not in corelib.ALL_TYPES \
+                and t.ggml_type not in FLOAT_TYPES:
+            return f"{name} is stored in a format with no kernel yet"
+    # anything in a block that the layout above does not account for would be
+    # a part silently left out (the indexer is: see FastModel)
+    n_layer = d["n_layer"]
+    for name in g.tensors:
+        if name.startswith("blk.") and int(name.split(".")[1]) < n_layer and \
+                ".indexer." not in name and ".nextn." not in name and name not in want:
+            return f"the file has a tensor this layout does not use ({name})"
+    # the per-layer settings, where the file gives them, must say the same
+    for key, got in (("attention.head_count_kv", [0 if ly["rec"] else 1 for ly in layers]),
+                     ("feed_forward_length", [ly["ff"] for ly in layers]),
+                     ("expert_feed_forward_length", [f if ly["moe"] else 0 for ly in layers])):
+        v = g.kv(key)
+        if isinstance(v, (list, tuple, np.ndarray)) and [int(x) for x in v][:n_layer] != got:
+            return f"its {key} setting does not match its tensors"
     return ""
 
 
@@ -369,7 +497,7 @@ class _Rows:
 
 
 class _Experts:
-    def __init__(self, lib, g: GGUFFile, prefix: str, n_embd: int):
+    def __init__(self, lib, g: GGUFFile, prefix: str, n_embd: int, latent: int = 0):
         self.lib = lib
         self.router = np.ascontiguousarray(
             dequantize(g.raw(prefix + "ffn_gate_inp.weight"),
@@ -382,8 +510,9 @@ class _Experts:
         shapes = []
         # Mistral 4 keeps each expert's gate rows and up rows in one matrix
         self.fused = g.has(prefix + "ffn_gate_up_exps.weight")
+        # NemoChonk's experts have no gate and work at `latent` width
         for part in (("gate_up", "gate_up", "down") if self.fused
-                     else ("gate", "up", "down")):
+                     else ("up", "down") if latent else ("gate", "up", "down")):
             name = f"{prefix}ffn_{part}_exps.weight"
             t = g.info(name)
             if t.ggml_type in FLOAT_TYPES:
@@ -405,6 +534,15 @@ class _Experts:
             shapes.append(tuple(int(s) for s in t.shape))
             path_, off_ = g.where(name)
             self.where.append((path_, off_, t.nbytes // int(t.shape[0])))
+        if latent:
+            # the up stack stands where the gate would be, with nothing of
+            # its own to fetch from the drive
+            self.t.insert(0, self.t[0])
+            self.p.insert(0, self.p[0])
+            self.keep.insert(0, None)
+            shapes.insert(0, shapes[0])
+            self.where.insert(0, (self.where[0][0], self.where[0][1], 0))
+            n_embd = latent
         if self.fused:
             n_e, two_ff, cols = shapes[0]
             row = cols * 4 if self.t[0] < 0 else (
@@ -506,6 +644,22 @@ class FastModel:
             top_k = int(g.kv("attention.indexer.top_k", 0) or 0)
             if top_k:
                 self.n_ctx = min(self.n_ctx, top_k)
+        # NemoChonk (Mistral 5 Nano): streams, delta-net layers that write
+        # three times a token, attention with one key head and no positions,
+        # experts on a narrow copy of the state. Its attention layers too
+        # have an "indexer" that picks which 2,048 earlier tokens to look
+        # at; it is not built, and the context stops where it would begin.
+        self.nemo = g.arch == "nemochonk"
+        self.lat = self.streams = self.dv = 0
+        if self.nemo:
+            why = _nemo_why_not(g)
+            if why:
+                raise Unsupported(why)
+            self.streams = int(g.kv("hyper_connection.count"))
+            self.lat = int(g.kv("moe_latent_size", 0) or 0)
+            top_k = int(g.kv("attention.indexer.top_k", 0) or 0)
+            if top_k and any(".indexer." in n for n in g.tensors):
+                self.n_ctx = min(self.n_ctx, top_k)
         # Llama 4 keeps attention inside blocks of this many tokens on most
         # layers; within one block that changes nothing, so the window
         # stops there
@@ -561,6 +715,11 @@ class FastModel:
                     self._bias[p + nm] = np.ascontiguousarray(
                         dequantize(g.raw(p + nm + ".bias"), t.ggml_type,
                                    t.shape), dtype=np.float32)
+            if self.nemo:
+                self._load_nemo_layer(L, p, moe_at[L])
+                if on_progress:
+                    on_progress(L + 1, total)
+                continue
             joined = g.arch == "phi3"
             merged = g.has(p + "attn_qkv_gate.weight")     # Qwen4: [q k v | gate] in one
             recurrent = (g.has(p + "attn_qkv.weight") or merged) and not joined
@@ -635,6 +794,11 @@ class FastModel:
             self._norm["output_norm"] = np.array(
                 dequantize(g.raw("output_norm.weight"), t.ggml_type, t.shape),
                 dtype=np.float32)
+        if self.nemo:
+            t = g.info("hc_head_read.weight")
+            self._norm["hc_head_read"] = np.ascontiguousarray(
+                dequantize(g.raw("hc_head_read.weight"), t.ggml_type, t.shape),
+                dtype=np.float32).reshape(-1)
         # Qwen4's n-gram embeddings: the current token hashed with the one
         # before it, and with the two before it, picks rows of a huge table
         self.ple = None
@@ -749,13 +913,15 @@ class FastModel:
         self.nv = int(g.kv("ssm.time_step_rank", 0) or 0)
         self.d_state = int(g.kv("ssm.state_size", 0) or 0)
         self.d_conv = int(g.kv("ssm.conv_kernel", 0) or 0)
+        if self.nemo and self.nk:
+            self.dv = int(g.kv("ssm.inner_size", 0) or 0) // self.nk
         self._snaps: dict[int, tuple] = {}
         # what the batched prompt reader in Python does not do
         special = (self.part_rot or self.sigmoid_gate or self.w_scale not in (0.0, 1.0)
                    or any(nm.endswith("ffn_gate_shexp") for nm in self._mat)
                    or any(e is not None and e.probs_b is not None for e in self._exp))
         self._any = (self.gpt_oss or self.rec or self.granite or self.mla or special
-                     or self.gemma or self.glimmer or bool(self.temp_beta) or self.llama4
+                     or self.nemo or self.gemma or self.glimmer or bool(self.temp_beta) or self.llama4
                      or any(m.dense is not None for m in
                             list(self._mat.values()) + [self.out])
                      or any(e is not None and e.dense for e in self._exp)
@@ -775,6 +941,28 @@ class FastModel:
         self._gpu = None
         self.gpu_note = ""
         self._start_gpu(device)
+
+    def _load_nemo_layer(self, L: int, p: str, moe: bool) -> None:
+        """One NemoChonk layer's matrices and vectors (the norms before
+        attention and the feed-forward are loaded with every family's)."""
+        g, lib = self.file, self.lib
+        rec = g.has(p + "ssm_conv1d.weight")
+        self._rec_layers.append(rec)
+        parts = ["attn_q", "attn_k", "attn_v", "attn_output"]
+        if rec:
+            parts += ["attn_gate", "ssm_alpha", "ssm_beta"]
+        if moe:
+            parts += ["ffn_latent_down", "ffn_latent_up", "ffn_up_shexp", "ffn_down_shexp"]
+        elif g.has(p + "ffn_up.weight"):
+            parts += ["ffn_up", "ffn_down"]
+        for nm in parts:
+            self._mat[p + nm] = _Mat(lib, g, p + nm + ".weight")
+        for nm in _NEMO_VECS:
+            if g.has(p + nm):
+                t = g.info(p + nm)
+                self._norm[p + nm] = np.ascontiguousarray(
+                    dequantize(g.raw(p + nm), t.ggml_type, t.shape), dtype=np.float32)
+        self._exp.append(_Experts(lib, g, p, self.cfg.hidden, latent=self.lat) if moe else None)
 
     def _start_gpu(self, device: str = "") -> None:
         """Run on the graphics processor when there is one worth using and
@@ -998,9 +1186,12 @@ class FastModel:
             if self.rec:
                 n_rec = sum(self._rec_layers)
                 cd = 2 * self.nk * self.d_state + self.nv * self.d_state
+                head = (self.nv, self.d_state, self.d_state)
+                if self.nemo:             # q | k three times | v three times; values narrower
+                    cd = self.nk * (self.d_state + _NEMO_REP * (self.d_state + self.dv))
+                    head = (self.nk, self.dv, self.d_state)
                 self.rconv = np.zeros((n_rec, cd, self.d_conv - 1), np.float32)
-                self.rS = np.zeros((n_rec, self.nv, self.d_state, self.d_state),
-                                   np.float32)
+                self.rS = np.zeros((n_rec,) + head, np.float32)
         if self.rec:
             self.rconv[:] = 0.0
             self.rS[:] = 0.0
@@ -1027,7 +1218,7 @@ class FastModel:
         n = max(512, self.cfg.n_ctx_train)
         if self.llama4:
             n = min(n, int(self.file.kv("attention.chunk_size", 8192) or 8192))
-        if self.mla or self.q4:
+        if self.mla or self.q4 or self.nemo:
             top_k = int(self.file.kv("attention.indexer.top_k", 0) or 0)
             if top_k:
                 n = min(n, top_k)
@@ -1322,6 +1513,9 @@ class FastModel:
         for L in range(c.n_layer):
             p = f"blk.{L}."
             ly = layers[L]
+            if self.nemo:
+                self._nemo_c_layer(ly, L, p)
+                continue
             if self._rec_layers[L]:
                 if p + "ssm_alpha" in self._mat:
                     qkv, z, ba, so, al = (self._mat[p + n] for n in _REC_MATS35)
@@ -1397,23 +1591,7 @@ class FastModel:
                 ly.b_router = F32P(e.b_router)
                 ly.probs_b = F32P(e.probs_b)
                 if self.xc_slots:
-                    ids = (ctypes.c_int32 * 3)(*[self._xc_file(w[0]) for w in e.where])
-                    offs = (ctypes.c_int64 * 3)(*[w[1] for w in e.where])
-                    szs = (ctypes.c_int64 * 3)(*[w[2] for w in e.where])
-                    if not self._xc_pool:
-                        xc = self.lib.rc_xc_new(e.n_expert, self.xc_slots, ids, offs, szs)
-                    elif not self._xc:
-                        # one pool for every layer: a slot goes to whichever
-                        # layer needs it, so the layers that spread over many
-                        # experts are not held to the same share as the rest
-                        xc = self.lib.rc_xc_new_pool(
-                            e.n_expert, self.xc_slots * self._xc_pool, ids, offs, szs)
-                    else:
-                        xc = self.lib.rc_xc_new_shared(self._xc[0], e.n_expert, ids, offs, szs)
-                    if not xc:
-                        raise MemoryError("could not set up the expert cache")
-                    self._xc.append(xc)
-                    ly.xc = xc
+                    ly.xc = self._new_xc(e)
                 ly.bg, ly.bu, ly.bd = (F32P(b) for b in e.bias)
             else:
                 g, u, d = (self._mat[p + n] for n in
@@ -1486,6 +1664,16 @@ class FastModel:
         m.eps, m.min_w = c.rms_eps, self.min_w
         m.n_vocab = self.out.rows
         m.out = self.out.cptr
+        if self.nemo:
+            m.nemo, m.hc, m.lat, m.dv, m.n_rep = 1, self.streams, self.lat, self.dv, _NEMO_REP
+            m.relu_clamp = _NEMO_CLAMP
+            m.decay_min = float(self.file.kv("ssm.decay_min", 0.0) or 0.0)
+            m.bias_logit = int(str(self.file.kv("router_bias_space", "")) == "logit")
+            m.head_read = self._norm["hc_head_read"].ctypes.data
+            m.n_ff_sh = max([mt.rows for nm, mt in self._mat.items()
+                             if nm.endswith("ffn_up_shexp")] or [0])
+            m.n_ff_max = max([m.n_ff, m.n_ff_sh] + [mt.rows for nm, mt in self._mat.items()
+                                                    if nm.endswith("ffn_up")])
         if self.hc:
             od, ou = self._mat["output_hc_down"], self._mat["output_hc_up"]
             m.hc, m.hc_rank, m.z_sigmoid = self.hc, self.hc_rank, 1
@@ -1504,6 +1692,71 @@ class FastModel:
         m.layers = layers
         self._c_keep = (layers, keep)
         return m
+
+    def _new_xc(self, e: _Experts):
+        """A cache for one layer's experts, read from the drive as needed."""
+        ids = (ctypes.c_int32 * 3)(*[self._xc_file(w[0]) for w in e.where])
+        offs = (ctypes.c_int64 * 3)(*[w[1] for w in e.where])
+        szs = (ctypes.c_int64 * 3)(*[w[2] for w in e.where])
+        if not self._xc_pool:
+            xc = self.lib.rc_xc_new(e.n_expert, self.xc_slots, ids, offs, szs)
+        elif not self._xc:
+            # one pool for every layer: a slot goes to whichever layer needs
+            # it, so the layers that spread over many experts are not held
+            # to the same share as the rest
+            xc = self.lib.rc_xc_new_pool(
+                e.n_expert, self.xc_slots * self._xc_pool, ids, offs, szs)
+        else:
+            xc = self.lib.rc_xc_new_shared(self._xc[0], e.n_expert, ids, offs, szs)
+        if not xc:
+            raise MemoryError("could not set up the expert cache")
+        self._xc.append(xc)
+        return xc
+
+    def _nemo_c_layer(self, ly, L: int, p: str) -> None:
+        """Describe one NemoChonk layer to the core (see nemo_decode)."""
+        N, M = self._norm, self._mat
+        F32P = lambda a: a.ctypes.data if a is not None else None
+        q, k, v, o = (M[p + n] for n in ("attn_q", "attn_k", "attn_v", "attn_output"))
+        ly.tq, ly.tk, ly.tv, ly.to = q.ctype, k.ctype, v.ctype, o.ctype
+        ly.q, ly.k, ly.v, ly.o = q.cptr, k.cptr, v.cptr, o.cptr
+        if self._rec_layers[L]:
+            z, al, ba = M[p + "attn_gate"], M[p + "ssm_alpha"], M[p + "ssm_beta"]
+            ly.kind = 3
+            ly.tz, ly.z, ly.tal, ly.al, ly.tba, ly.ba = (
+                z.ctype, z.cptr, al.ctype, al.cptr, ba.ctype, ba.cptr)
+            for field, nm in (("conv", "ssm_conv1d.weight"), ("ssm_dt", "ssm_dt.bias"),
+                              ("ssm_a", "ssm_a.weight"), ("ssm_norm", "ssm_norm.weight")):
+                setattr(ly, field, F32P(N[p + nm]))
+            ri = sum(self._rec_layers[:L])
+            ly.conv_state = self.rconv[ri].ctypes.data
+            ly.S = self.rS[ri].ctypes.data
+        ly.attn_norm = F32P(N[p + "attn_norm"])
+        ly.ffn_norm = F32P(N.get(p + "ffn_norm"))
+        for field, nm in (("ha_read", "hc_attn_read"), ("ha_write", "hc_attn_write"),
+                          ("ha_mix", "hc_attn_mix"), ("hf_read", "hc_ffn_read"),
+                          ("hf_write", "hc_ffn_write"), ("hf_mix", "hc_ffn_mix"),
+                          ("hm_read", "hc_moe_read"), ("pre_exp_norm", "ffn_pre_exp_norm"),
+                          ("routed_norm", "ffn_routed_norm")):
+            setattr(ly, field, F32P(N.get(p + nm + ".weight")))
+        e = self._exp[L]
+        if e is not None:
+            ly.tg, ly.tu, ly.td = e.t
+            ly.g, ly.u, ly.d = e.p
+            ly.router = e.router.ctypes.data
+            ly.probs_b = F32P(e.probs_b)
+            if self.xc_slots:
+                ly.xc = self._new_xc(e)
+            ld, lu, su, sd = (M[p + n] for n in ("ffn_latent_down", "ffn_latent_up",
+                                                 "ffn_up_shexp", "ffn_down_shexp"))
+            ly.tld, ly.ld, ly.tlu, ly.lu = ld.ctype, ld.cptr, lu.ctype, lu.cptr
+            ly.tsu, ly.su, ly.tsd, ly.sd = su.ctype, su.cptr, sd.ctype, sd.cptr
+        elif p + "ffn_up" in M:
+            u, d = M[p + "ffn_up"], M[p + "ffn_down"]
+            ly.tu, ly.u, ly.td, ly.d = u.ctype, u.cptr, d.ctype, d.cptr
+            ly.n_ff_l = u.rows
+        ly.kq, ly.vq = self.kq[L].ctypes.data, self.vq[L].ctypes.data
+        ly.ks, ly.vs = self.ks[L].ctypes.data, self.vs[L].ctypes.data
 
     def _xc_file(self, path) -> int:
         """The core's id for one of the model's files, opened once."""
@@ -1548,7 +1801,7 @@ class FastModel:
         if self._batch_ok is None:
             self._batch_ok = bool(
                 os.environ.get("REVO_PROMPT_BATCH", "1") != "0" and self._c is not None
-                and not self.hc and not self.llama4
+                and not self.hc and not self.nemo and not self.llama4
                 and not (self.temp_beta and self.temp_floor)
                 and self.lib.rc_prompt_any_ok(ctypes.byref(self._c)))
         if not self._batch_ok:
@@ -1797,6 +2050,8 @@ class FastModel:
         """
         if not token_ids:
             raise ValueError("no tokens to embed")
+        if self.nemo:
+            raise Unsupported("embeddings are not built for this architecture")
         ids = [int(t) for t in token_ids][:self.n_ctx]
         self.reset()
         if self._any or (self._c is not None and len(ids) < 4):

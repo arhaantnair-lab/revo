@@ -739,8 +739,25 @@ dense model: every token reads all of its weights, about 11 GB in the
 smallest file, so `revo plan` predicts about 3 tok/s on the 16 GB laptop
 above, not the 17 the mixture-of-experts Qwen reaches. Its draft head
 (`dflash`, which proposes 16 tokens at a time for the model to confirm) is
-the way to more, and is not implemented. **Mistral 5 Nano** (NemoChonk
-95B-A7B) is not implemented: its smallest file is 27 GB.
+the way to more, and is not implemented.
+
+**Mistral 5 Nano** (NemoChonk 95B-A7B, `nemochonk`) is an architecture the
+engine has too: three streams of state read and written with small mixing
+matrices, 32 delta-net layers that write each head three times a token, 8
+attention layers with no position encoding, and experts that work on a
+768-wide latent (512 a layer, 10 used) with a shared expert beside them.
+`revo pull unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` fetches it.
+`tests/test_nemochonk.py` checks a small model in that layout against a
+float64 reading of the published description (worst difference 4e-5 of the
+largest score, and removing any one feature from the reference breaks the
+match), and checks that experts read from the drive give the same scores
+as experts in memory. **No real file has been run and no speed is
+measured.** Its smallest file is 27 GB; a token uses about 3.2 GB of it,
+2.8 GB of that the same every token and 0.4 GB the experts it picked, so
+on a 16 GB machine most experts are read from the SSD as they are chosen.
+Not done for it: the part that picks which earlier tokens to look at (the
+window is held to 2,048 tokens, inside which it is not needed), its draft
+head, reading a prompt a layer at a time, and the GPU.
 
 **Checking what the model writes.** After every `write_file` or `edit_file`
 of a code file, revo checks it and puts the result in what the model reads
