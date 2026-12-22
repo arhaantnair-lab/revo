@@ -667,4 +667,7 @@ class Agent:
             t = self.last_timings
             d["prompt_tps"] = round(t.get("prompt_per_second") or 0, 1)
             d["gen_tps"] = round(t.get("predicted_per_second") or 0, 1)
+            if t.get("draft_proposed"):
+                d["drafts_right_pct"] = round(
+                    100 * (t.get("draft_accepted") or 0) / t["draft_proposed"])
         return d

@@ -319,8 +319,9 @@ def list_draft_heads(repo: str, refresh: bool = False) -> list[GGUFFile]:
     """MTP / speculative-decoding heads published alongside the weights.
 
     Paired with its parent, one drafts several tokens per step for the model
-    to verify in a single pass. revo's engine does not use them yet; they are
-    listed so they are never mistaken for the model itself.
+    to verify in a single pass. revo's engine uses the ones it has a drafter
+    for (see revo.native.draft); all are listed so that none is ever
+    mistaken for the model itself.
     """
     try:
         files = fetch_tree(repo, refresh=refresh)
@@ -340,6 +341,30 @@ def list_draft_heads(repo: str, refresh: bool = False) -> list[GGUFFile]:
     # smallest thing to keep resident
     out.sort(key=lambda f: f.size)
     return out
+
+
+# Where a model's draft head is kept: models/<repo name>/draft/. The folder
+# name alone marks what is in it as a draft head (is_draft_head), whatever
+# the file is called, and the engine looks there (draft.find_draft_file).
+DRAFT_DIR = "draft"
+
+
+def draft_dir(repo: str) -> Path:
+    return models_dir() / repo.split("/")[-1] / DRAFT_DIR
+
+
+def best_draft_head(heads: list[GGUFFile], want: str = "q8_0") -> Optional[GGUFFile]:
+    """The draft head to fetch: the one stored at `want`, else the most
+    exact. A drafter is a small file run on every token, so unlike the
+    model it is taken at high precision; only "MTP" heads count, the kind
+    the engine has a drafter for."""
+    mtp = [h for h in heads if h.path.lower().split("/")[-1].startswith("mtp")] or list(heads)
+    if not mtp:
+        return None
+    for h in mtp:
+        if h.quant == want.lower():
+            return h
+    return sorted(mtp, key=lambda h: (-quality(h.quant), h.size))[0]
 
 
 # ---------------------------------------------------------------------------
@@ -527,6 +552,8 @@ def installed() -> list[tuple[str, str, Path, float]]:
         m = _SHARD_RE.search(p.name)
         if m and m.group(1) != "00001":
             continue
+        if is_draft_head(p.relative_to(base).as_posix()):
+            continue                      # a model's draft head is not a model
         q = parse_quant(p.name) or "?"
         size = p.stat().st_size
         if m:
@@ -538,10 +565,11 @@ def installed() -> list[tuple[str, str, Path, float]]:
     return sorted(out)
 
 
-def download(repo: str, gguf: GGUFFile, on_progress=None) -> Path:
-    """Download a (possibly sharded) GGUF into the revo model store."""
+def download(repo: str, gguf: GGUFFile, on_progress=None, dest: Optional[Path] = None) -> Path:
+    """Download a (possibly sharded) GGUF into the revo model store (or
+    into `dest`: a draft head goes into draft_dir)."""
     from huggingface_hub import hf_hub_download
-    dest = local_path(repo, gguf.quant)
+    dest = Path(dest) if dest is not None else local_path(repo, gguf.quant)
     dest.mkdir(parents=True, exist_ok=True)
     first: Optional[Path] = None
     for i, rel in enumerate(gguf.shards):

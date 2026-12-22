@@ -1630,6 +1630,47 @@ def cmd_app(cfg: Config, args) -> int:
     return app_mod.serve(cfg, args)
 
 
+def pull_draft_head(cfg: Config, spec, gguf, args, free_gb: float):
+    """A model whose architecture the engine can draft for: fetch its draft
+    head too, into the place the engine looks (hub.draft_dir). Skipped with
+    --no-draft, REVO_DRAFT=0 or draft = false. Never fails the pull.
+    Returns the head's path, the file it would fetch (--dry-run), or None."""
+    from .native import draft
+    if getattr(args, "no_draft", False) or not draft.enabled(cfg) \
+            or spec.arch not in draft.DRAFT_ARCHS:
+        return None
+    repo = gguf.repo or spec.repo
+    have = hub.find_local(repo, draft_head=True)
+    if have is not None:
+        return have
+    head = None
+    for r in dict.fromkeys(x for x in (spec.draft_repo, repo, spec.repo) if x):
+        head = hub.best_draft_head(hub.list_draft_heads(r))
+        if head is not None:
+            break
+    if head is None:
+        return None
+    if hub.disk_room_gb(head.size_gb, free_gb) < 0:
+        ui.warn(f"no room for the draft head ({head.size_gb:.1f} GB); the model "
+                f"runs without it, only slower")
+        return None
+    if getattr(args, "dry_run", False):
+        ui.info(f"would also download its draft head {head.path} "
+                f"({head.size_gb:.1f} GB): it guesses tokens ahead for the model "
+                f"to check (--no-draft to skip)")
+        return head
+    ui.info(f"also fetching its draft head {head.path} ({head.size_gb:.1f} GB): "
+            f"it guesses tokens ahead for the model to check")
+    try:
+        # under the model's own folder, whichever repo the head came from
+        p = hub.download(head.repo, head, dest=hub.draft_dir(repo))
+    except Exception as e:
+        ui.warn(f"draft head download failed ({e}); the model runs without it")
+        return None
+    ui.ok(f"draft head at {p}")
+    return p
+
+
 def cmd_pull(cfg: Config, args) -> int:
     ensure_dirs()
     hw = detect()
@@ -1682,6 +1723,7 @@ def cmd_pull(cfg: Config, args) -> int:
             f"  ({len(gguf.shards)} file(s))")
     if hub.find_local(gguf.repo, gguf.quant) is not None:
         ui.ok("already downloaded")
+        pull_draft_head(cfg, spec, gguf, args, free)
         return 0
     room = hub.disk_room_gb(gguf.size_gb, free)
     if room < 0:
@@ -1704,6 +1746,7 @@ def cmd_pull(cfg: Config, args) -> int:
     if getattr(args, "dry_run", False):
         ui.info(f"would download from {gguf.repo or spec.repo}; "
                 f"{room:.0f} GB would stay free")
+        pull_draft_head(cfg, spec, gguf, args, free - gguf.size_gb)
         return 0
 
     def prog(i, n, rel):
@@ -1715,6 +1758,7 @@ def cmd_pull(cfg: Config, args) -> int:
         ui.error(f"download failed: {e}")
         return 1
     ui.ok(f"downloaded to {path}")
+    pull_draft_head(cfg, spec, gguf, args, free - gguf.size_gb)
 
     if spec.vision or getattr(args, "vision", False):
         projs = hub.list_projectors(spec.repo)
@@ -2113,6 +2157,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "terminal). ram: the best that fits in memory")
     pl.add_argument("--dry-run", action="store_true",
                     help="say what would be downloaded and stop")
+    pl.add_argument("--no-draft", action="store_true",
+                    help="do not also fetch the model's draft head")
 
     m = sub.add_parser("models", help="list models")
     m.add_argument("--installed", action="store_true", help="only what is local")
@@ -2173,6 +2219,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "terminal). ram: the best that fits in memory")
     hb.add_argument("--dry-run", action="store_true",
                     help="say what would be downloaded and stop")
+    hb.add_argument("--no-draft", action="store_true",
+                    help="do not also fetch the model's draft head")
 
     ap = sub.add_parser("app", help="the desktop app: chat, files, terminal "
                                     "and the model hub in one window")

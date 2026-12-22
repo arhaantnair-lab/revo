@@ -490,6 +490,10 @@ def turn_footer(timings: dict, ctx_stats: dict) -> None:
     if tps and n:
         parts.append(f"{tps:.1f} tok/s")
         parts.append(f"{int(n):,} tokens")
+    dp = (timings or {}).get("draft_proposed") or 0
+    if dp:
+        da = (timings or {}).get("draft_accepted") or 0
+        parts.append(f"drafts {100 * da // dp}% right ({int(da):,} of {int(dp):,})")
     used = ctx_stats.get("used"); budget = ctx_stats.get("budget")
     if used is not None and budget:
         parts.append(f"context {100 * used // max(1, budget)}%")

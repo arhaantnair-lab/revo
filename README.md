@@ -765,8 +765,35 @@ laptop has not been measured; the estimate for it is 11-14 tok/s in RAM
 and 6-10 with the real file on 16 GB, depending on how often a token's
 experts are already in memory, which only the real weights can show.
 Not done for it: the part that picks which earlier tokens to look at (the
-window is held to 2,048 tokens, inside which it is not needed), its draft
-head, reading a prompt a layer at a time, and the GPU.
+window is held to 2,048 tokens, inside which it is not needed), reading a
+prompt a layer at a time, and the GPU.
+
+**Drafting.** The model is published with a small draft head (one extra
+block that guesses the next tokens from the model's last state). `revo
+pull` fetches its 8-bit file into a `draft` folder beside the model
+(`--no-draft` leaves it), and the engine then uses it by itself: the head
+guesses up to three tokens ahead, the model works through the token it
+chose and the guesses in one pass (`rc_nemo_decode_k`: every matrix is
+applied to all of them while its rows are in the processor's cache), and
+the guesses that are what the model would have chosen anyway cost no pass
+of their own. A wrong guess and everything after it is dropped, and the
+model's own choice at that place is already there. Every token is still
+sampled from the model's own scores, so the reply is the same tokens as
+without drafting, with the same seed; `tests/test_draft.py` checks that,
+that a pass over K tokens gives the bits of K passes, and the draft head
+against a float64 reading of the reference. How many tokens to guess is
+found while running, from the time passes take and how often guesses are
+right (`draft_ahead` in the config or `REVO_DRAFT_AHEAD=1..7` fixes it;
+`draft = false` or `REVO_DRAFT=0` turns drafting off). **Measured only on
+the stand-in, with the laptop holding its processor to about 38%:** a pass
+over 2, 3 and 4 tokens takes 1.6, 2.7 and 3.4 times a pass over one, and a
+guess 0.05-0.1 of one, so in that state guessing one token ahead pays
+only when more than about three guesses in four are right (10% more
+tokens a second at nine in ten) and guessing further does not pay. How
+often the real head is right, and what a pass over several tokens costs on
+a cool machine, are not measured. The drafting loop (`revo/native/draft.py`)
+knows nothing of this architecture; the others do not have a pass over
+several tokens yet and run as before.
 
 **Checking what the model writes.** After every `write_file` or `edit_file`
 of a code file, revo checks it and puts the result in what the model reads

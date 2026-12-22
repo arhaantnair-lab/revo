@@ -71,7 +71,9 @@ class RcLayer(ctypes.Structure):
                 ("hf_read", _P), ("hf_write", _P), ("hf_mix", _P),
                 ("hm_read", _P), ("pre_exp_norm", _P), ("routed_norm", _P),
                 ("ld", _P), ("lu", _P),
-                ("tld", ctypes.c_int32), ("tlu", ctypes.c_int32)]
+                ("tld", ctypes.c_int32), ("tlu", ctypes.c_int32),
+                ("eh", _P), ("teh", ctypes.c_int32), ("pad8", ctypes.c_int32),
+                ("enorm", _P), ("hnorm", _P), ("shnorm", _P)]
 
 
 class RcModel(ctypes.Structure):
@@ -104,7 +106,7 @@ class RcModel(ctypes.Structure):
                 ("dv", ctypes.c_int32), ("n_rep", ctypes.c_int32),
                 ("bias_logit", ctypes.c_int32), ("pad7", ctypes.c_int32),
                 ("relu_clamp", ctypes.c_float), ("decay_min", ctypes.c_float),
-                ("head_read", _P)]
+                ("head_read", _P), ("hout", _P)]
 
 
 _lib: Optional[ctypes.CDLL] = None
@@ -347,6 +349,10 @@ def load() -> Optional[ctypes.CDLL]:
     lib.rc_attn_ext.restype = i32
     lib.rc_decode_any.argtypes = [ctypes.POINTER(RcModel), vp, i64, vp, vp]
     lib.rc_decode_any.restype = i32
+    lib.rc_nemo_decode_k.argtypes = [ctypes.POINTER(RcModel), i32, vp, i64, vp, vp, vp, vp, vp]
+    lib.rc_nemo_decode_k.restype = i32
+    lib.rc_nemo_draft.argtypes = [ctypes.POINTER(RcModel), vp, vp, i64, i64, vp, vp, vp]
+    lib.rc_nemo_draft.restype = i32
     lib.rc_prompt_any.argtypes = [ctypes.POINTER(RcModel), vp, i64, i32, vp]
     lib.rc_prompt_any.restype = i32
     lib.rc_prompt_any_ok.argtypes = [ctypes.POINTER(RcModel)]

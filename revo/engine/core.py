@@ -370,6 +370,8 @@ class CoreEngine(Engine):
         self._cached: list[int] = []      # tokens whose state is in the cache
         self._load_seconds = 0.0
         self.n_ctx = self.want_ctx
+        self.drafter = None               # revo.native.draft: guesses tokens ahead
+        self.draft_stats = {"passes": 0, "plain": 0, "proposed": 0, "accepted": 0}
 
     # -- lifecycle ---------------------------------------------------------
     async def start(self, timeout: float = 900.0, on_log=None) -> None:
@@ -403,6 +405,7 @@ class CoreEngine(Engine):
         self._load_seconds = time.time() - t0
         self._template = self._build_template()
         await asyncio.to_thread(self._warm_experts)
+        await asyncio.to_thread(self._start_drafter)
         if on_log:
             m = self.model
             kind = (f"{m.n_used} of {m.n_expert} experts per token"
@@ -414,6 +417,42 @@ class CoreEngine(Engine):
                 on_log(f"running on the GPU: {m._gpu.describe()}")
             elif self._gpu_worth_a_line(m):
                 on_log(f"running on the processor: {m.gpu_note}")
+            if self.drafter is not None:
+                from ..native import draft
+                n = draft.ahead(self.cfg)
+                on_log(f"drafting with the model's {self.drafter.name} "
+                       f"({Path(str(getattr(self.drafter, 'path', ''))).name}): "
+                       + (f"{n} token{'s' if n != 1 else ''} ahead" if n
+                          else "as many tokens ahead as pays, found while running")
+                       + f", {self.drafter.ram_bytes / (1 << 20):.0f} MB more memory; "
+                       f"every token is still the model's own choice")
+
+    def _start_drafter(self) -> None:
+        """Use the model's drafter when it has one and can check several
+        tokens in one pass. Any failure leaves plain decoding."""
+        from ..native import draft
+        self.drafter = None
+        m = self.model
+        if m is None or not draft.enabled(self.cfg) or not hasattr(m, "make_drafter"):
+            return
+        try:
+            self.drafter = m.make_drafter()
+        except Exception:
+            self.drafter = None
+
+    def _speculator(self):
+        """A Speculator for one reply, or None for plain decoding."""
+        from ..native import draft
+        m = self.model
+        if self.drafter is None or not draft.enabled(self.cfg) or m.multi_max() < 2:
+            return None
+        n = draft.ahead(self.cfg)
+        spec = getattr(self, "_spec", None)
+        if spec is None or spec.m is not m or spec.d is not self.drafter or self._spec_n != n:
+            spec = self._spec = draft.Speculator(m, self.drafter, n)
+            self._spec_n = n
+        spec.begin()
+        return spec
 
     @staticmethod
     def _gpu_worth_a_line(m) -> bool:
@@ -464,6 +503,7 @@ class CoreEngine(Engine):
         await asyncio.to_thread(self._save_hot_experts)
         m, self.model = self.model, None
         self._cached = []
+        self.drafter = self._spec = None  # closed with the model
         if m is not None:
             await asyncio.to_thread(m.close)
         from .. import power
@@ -958,7 +998,9 @@ class CoreEngine(Engine):
 
             def work() -> None:
                 produced: list[int] = []
+                spec = None
                 try:
+                    spec = self._speculator()
                     t0 = time.perf_counter()
                     hot0 = self.guard.paused_seconds
                     logits, reused = self._read(
@@ -1000,10 +1042,13 @@ class CoreEngine(Engine):
                             if stop_strings and any(s in seen for s in stop_strings):
                                 reason = "stop"
                                 break
-                        logits = self.model.forward([nxt])
+                        # with a drafter the scores may already be there:
+                        # the token was guessed and checked a pass ago
+                        logits = spec.step(nxt) if spec else self.model.forward([nxt])
                         self._cached.append(nxt)
                         self._cool_down(lambda p: put("progress", p), cancel)
-                    put("done", {"n": len(produced),
+                    drafted = spec.stats() if spec else None
+                    put("done", {"n": len(produced), "draft": drafted,
                                  "seconds": max(0.0, time.perf_counter() - t0
                                                 - (self.guard.paused_seconds - hot0)),
                                  "paused_seconds": self.guard.paused_seconds - hot0,
@@ -1016,6 +1061,11 @@ class CoreEngine(Engine):
                 except Exception as e:
                     put("error", e)
                 finally:
+                    if spec is not None:
+                        spec.finish()
+                        for k, v in spec.stats().items():
+                            if k in self.draft_stats:
+                                self.draft_stats[k] += v
                     # whatever happened, the record must match the cache
                     self._cached = self._cached[:self.model.pos]
                     self.checkpoint_file_ctx()
@@ -1054,6 +1104,10 @@ class CoreEngine(Engine):
                                    "completion_tokens": d["n"],
                                    "total_tokens": d["prompt_n"] + d["n"]},
                             timings={
+                                **({"draft_proposed": d["draft"]["proposed"],
+                                    "draft_accepted": d["draft"]["accepted"],
+                                    "draft_passes": d["draft"]["passes"]}
+                                   if d.get("draft") else {}),
                                 "predicted_per_second": d["n"] / secs,
                                 "predicted_n": d["n"],
                                 "prompt_n": new,

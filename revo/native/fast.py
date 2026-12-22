@@ -208,7 +208,7 @@ def _nemo_why_not(g) -> str:
         "E", "nh", "hd", "H", "h", "ds", "dv", "kc", "lat", "ne", "r"))
     if not g.has("output_norm.weight") or not g.has("hc_head_read.weight"):
         return ("this file holds the model's draft head only, not the model "
-                "(the draft head is not used)")
+                "(kept beside the model, it is used by itself)")
     if not 1 <= H <= 8:
         return f"{H} residual streams is not a number this engine handles"
     if int(g.kv("expert_gating_func", 0) or 0) != 2 or \
@@ -941,6 +941,10 @@ class FastModel:
         self._gpu = None
         self.gpu_note = ""
         self._start_gpu(device)
+        self._drafter = None              # see revo.native.draft
+        self._multi = None                # tokens decoded ahead, not yet taken
+        self._alt: list[tuple] = []       # spare copies of the running state
+        self._hout = None
 
     def _load_nemo_layer(self, L: int, p: str, moe: bool) -> None:
         """One NemoChonk layer's matrices and vectors (the norms before
@@ -1002,7 +1006,7 @@ class FastModel:
             return                        # biases, unquantised or joined stacks: not cached
         # never in memory whatever happens: Qwen4's n-gram table (a token
         # reads 16 of its 160 million rows) and the parts this engine does
-        # not use (the draft head, the indexer)
+        # not use from this file (a draft head inside it, the indexer)
         n_layer = self.cfg.n_layer
         self._idle = {n for n in g.tensors if n == _PLE_TABLE or ".nextn." in n
                       or ".indexer." in n
@@ -1168,6 +1172,10 @@ class FastModel:
     # -- state -------------------------------------------------------------
     def reset(self, alloc: bool = False) -> None:
         c = self.cfg
+        if not alloc:
+            self._multi = None
+            if self._drafter is not None:
+                self._drafter.reset()
         if alloc:
             shape = (c.n_layer, self.n_ctx, c.n_head_kv, c.head_dim)
             # zeros are not touched until written, so the cache costs RAM only
@@ -1257,6 +1265,8 @@ class FastModel:
         if n_ctx != self.n_ctx:
             self.n_ctx = n_ctx
             self._make_tables()
+            if getattr(self, "_drafter", None) is not None:
+                self._drafter.resize(n_ctx)
         self._repoint()
         self._cache_dir = folder
         a = b = None                         # the loop's last pair still maps the file
@@ -1393,11 +1403,18 @@ class FastModel:
         """Forget everything after the first n tokens. Returns how many are
         kept, which for a model with running state can be fewer than n."""
         n = max(0, min(int(n), self.pos))
+        self._multi = None
         if self.on_gpu:
             if self.rec and n != self.pos:
                 n = self._gpu.truncate(n)
             self.pos = n
             return n
+        n = self._truncate(n)
+        if self._drafter is not None:
+            self._drafter.truncate(n)
+        return n
+
+    def _truncate(self, n: int) -> int:
         if self.rec and n != self.pos:
             at = max((p for p in self._snaps if p <= n), default=0)
             if at > 0:
@@ -1496,6 +1513,10 @@ class FastModel:
         except Exception:
             return []
         self.pos = n
+        self._multi = None
+        if self._drafter is not None:
+            self._drafter.reset()
+            self._drafter.filled = -1     # it saw none of these tokens
         if self.rec:
             self._snaps = {}
             self.snapshot()
@@ -1840,6 +1861,7 @@ class FastModel:
         used = ctypes.c_int32(0)
         if self.pos >= self.n_ctx:
             raise ValueError(f"the window of {self.n_ctx} tokens is full")
+        self._multi = None                # anything decoded ahead is void now
         if self._gpu is not None:
             logits = self._gpu.decode(h, self.pos, want_logits)
             self.pos += 1
@@ -1870,6 +1892,8 @@ class FastModel:
                 ctypes.byref(used))
         if rc != 0:
             raise RuntimeError(f"rc_decode failed: {rc}")
+        if self._drafter is not None:
+            self._drafter.advance(int(token), self.pos, self._hout)
         self.pos += 1
         self.experts_run += used.value
         self.tokens_run += 1
@@ -2086,7 +2110,135 @@ class FastModel:
             h = self._block(h, L, start)
         self.pos = start + n
 
+    # -- several tokens in one pass (see revo.native.draft) ------------------
+    def multi_max(self) -> int:
+        """How many tokens one pass can take, the later ones to be accepted
+        or taken back one by one. 1: this model has no such pass."""
+        if not self.nemo or self._c is None or self._gpu is not None:
+            return 1
+        return 8
+
+    def multi_pending(self) -> int:
+        mp = self._multi
+        return len(mp["tokens"]) - 1 - mp["done"] if mp else 0
+
+    def multi_drop(self) -> None:
+        """Forget the tokens decoded ahead. Their keys and values lie past
+        the position and are written over; the running state they left is in
+        spare copies that are simply not taken."""
+        self._multi = None
+
+    def _point_state(self) -> None:
+        """The core holds addresses into the running state: renew them."""
+        layers = self._c_keep[0]
+        ri = 0
+        for L, rec in enumerate(self._rec_layers):
+            if rec:
+                layers[L].conv_state = self.rconv[ri].ctypes.data
+                layers[L].S = self.rS[ri].ctypes.data
+                ri += 1
+
+    def decode_multi(self, tokens: list[int]) -> np.ndarray:
+        """tokens[0] at the current position and the rest after it, in one
+        pass. Returns the scores after each, [len(tokens), n_vocab]. The
+        model is left where forward([tokens[0]]) would leave it; the others
+        are pending (multi_accept / multi_drop)."""
+        K = len(tokens)
+        self._multi = None
+        if K == 1:
+            return self._decode_one(int(tokens[0]))
+        if K < 1 or K > self.multi_max():
+            raise ValueError(f"cannot take {K} tokens in one pass")
+        if self.pos + K > self.n_ctx:
+            raise ValueError(f"the window of {self.n_ctx} tokens is full")
+        if self.rec:
+            while len(self._alt) < K - 1:
+                self._alt.append((np.zeros_like(self.rconv), np.zeros_like(self.rS)))
+        h = np.ascontiguousarray(self.embd.rows_as_float(
+            np.asarray([int(t) for t in tokens], dtype=np.int64)), dtype=np.float32)
+        logits = np.empty((K, self.out.rows), dtype=np.float32)
+        hout = np.empty((K, self.cfg.hidden), dtype=np.float32)
+        used = ctypes.c_int32(0)
+        VP = ctypes.c_void_p
+        sets = [(self.rconv, self.rS)] + self._alt[:K - 1] if self.rec else []
+        cset = (VP * K)(*[a[0].ctypes.data for a in sets]) if sets else None
+        sset = (VP * K)(*[a[1].ctypes.data for a in sets]) if sets else None
+        rc = self.lib.rc_nemo_decode_k(ctypes.byref(self._c), K, h.ctypes.data, self.pos,
+                                       logits.ctypes.data, hout.ctypes.data,
+                                       sset, cset, ctypes.byref(used))
+        if rc != 0:
+            raise RuntimeError(f"rc_nemo_decode_k failed: {rc}")
+        if self._drafter is not None:
+            self._drafter.advance(int(tokens[0]), self.pos, hout[0])
+        self.pos += 1
+        self.experts_run += used.value // K
+        self.tokens_run += 1
+        self._multi = {"tokens": [int(t) for t in tokens], "hout": hout, "done": 0,
+                       "used": used.value // K}
+        return logits
+
+    def multi_accept(self) -> None:
+        """The next pending token was the right one: take it. The running
+        state it left becomes the model's by exchanging the arrays."""
+        mp = self._multi
+        if not mp or mp["done"] + 1 >= len(mp["tokens"]):
+            raise ValueError("no token is pending")
+        j = mp["done"] + 1
+        if self.rec:
+            (self.rconv, self.rS), self._alt[j - 1] = self._alt[j - 1], (self.rconv, self.rS)
+            self._point_state()
+        if self._drafter is not None:
+            self._drafter.advance(mp["tokens"][j], self.pos, mp["hout"][j])
+        self.pos += 1
+        self.experts_run += mp["used"]
+        self.tokens_run += 1
+        mp["done"] = j
+        if j + 1 >= len(mp["tokens"]):
+            self._multi = None
+
+    def make_drafter(self, path=None):
+        """A drafter for this model, attached to it, or None when it has
+        none (no draft head beside the file, or one that cannot be used:
+        the reason is left in self.draft_note)."""
+        from . import draft
+        self.draft_note = ""
+        if self._drafter is not None:
+            return self._drafter
+        if self.multi_max() < 2:
+            self.draft_note = ("this model has no pass that takes several tokens"
+                               if self._gpu is None else "the model is running on the GPU")
+            return None
+        path = path or draft.find_draft_file(self.file.paths[0])
+        if path is None:
+            self.draft_note = "no draft head beside the model"
+            return None
+        try:
+            d = draft.MtpDrafter(self, path)
+        except (Unsupported, OSError, KeyError, ValueError, MemoryError) as e:
+            self.draft_note = f"the draft head cannot be used: {e}"
+            return None
+        self.attach_drafter(d)
+        return d
+
+    def attach_drafter(self, d) -> None:
+        """Tell `d` about every token from now on (None: stop)."""
+        self._multi = None
+        self._drafter = d
+        if d is None:
+            if self._c is not None:
+                self._c.hout = None
+            return
+        if self.nemo and self._c is not None:
+            self._hout = np.zeros(self.cfg.hidden, np.float32)
+            self._c.hout = self._hout.ctypes.data
+        if hasattr(d, "filled"):
+            d.filled = -1                 # what the model holds now, it did not see
+
     def close(self) -> None:
+        if getattr(self, "_drafter", None) is not None:
+            self._c is not None and setattr(self._c, "hout", None)
+            self._drafter.close()
+            self._drafter = None
         if getattr(self, "_gpu", None) is not None:
             self._gpu.close()
             self._gpu = None
