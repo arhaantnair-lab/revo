@@ -755,6 +755,15 @@ as experts in memory. **No real file has been run and no speed is
 measured.** Its smallest file is 27 GB; a token uses about 3.2 GB of it,
 2.8 GB of that the same every token and 0.4 GB the experts it picked, so
 on a 16 GB machine most experts are read from the SSD as they are chosen.
+Speed, on a stand-in with the real layer sizes and weight formats (random
+weights, 32 experts a layer instead of 512, all in RAM): 1.5-1.9 tok/s,
+**measured only while the laptop was holding its processor to 35-48% of
+its clock**, the state in which the Qwen model does 2-5 instead of 17.
+Tuning in that state (row kernels for the 1-bit and 2-bit expert formats,
+an expert step of its own) gave 15-25% with bit-identical scores. A cool
+laptop has not been measured; the estimate for it is 11-14 tok/s in RAM
+and 6-10 with the real file on 16 GB, depending on how often a token's
+experts are already in memory, which only the real weights can show.
 Not done for it: the part that picks which earlier tokens to look at (the
 window is held to 2,048 tokens, inside which it is not needed), its draft
 head, reading a prompt a layer at a time, and the GPU.

@@ -725,8 +725,41 @@ static inline int32_t min_term(const ublock *u, const int16_t *bs) {
 
 #define SC2(lo, hi) _mm256_set_m128i(_mm_set1_epi16((short)(hi)), _mm_set1_epi16((short)(lo)))
 
+/* PICK(v, k): 16-bit word k of each half of v, repeated across that half */
+#define PK(k) { 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, \
+                2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1 }
+static const uint8_t k_pick[8][32] __attribute__((aligned(32))) =
+    { PK(0), PK(1), PK(2), PK(3), PK(4), PK(5), PK(6), PK(7) };
+#undef PK
+#define PICK(v, k) _mm256_shuffle_epi8(v, _mm256_load_si256((const __m256i *)k_pick[k]))
+
+/* Eight bytes holding two 4-bit scales each, as the multipliers 2s + 1 in
+ * 16 bits: the low nibbles in the low half, the high ones in the high half.
+ * PICK(.., ib) is then the pair of scales for weights [32ib, 32ib + 16) and
+ * [32ib + 16, 32ib + 32), where building it from two numbers per 32 weights
+ * took as long as the multiply it feeds. */
+static inline __m256i scales_lh(const uint8_t *scales) {
+    const __m128i s8 = _mm_loadl_epi64((const __m128i *)scales), m = _mm_set1_epi8(0x0f);
+    const __m128i lo = _mm_cvtepu8_epi16(_mm_and_si128(s8, m));
+    const __m128i hi = _mm_cvtepu8_epi16(_mm_and_si128(_mm_srli_epi16(s8, 4), m));
+    return _mm256_or_si256(_mm256_slli_epi16(_mm256_set_m128i(hi, lo), 1), _mm256_set1_epi16(1));
+}
+
+/* 32 sign bits -> a byte each: -1 where the bit is set, +1 where not */
+static inline __m256i signs32(const uint8_t *sn) {
+    int32_t w;
+    memcpy(&w, sn, 4);
+    __m256i b = _mm256_shuffle_epi8(_mm256_set1_epi32(w),
+        _mm256_set_epi64x(0x0303030303030303LL, 0x0202020202020202LL,
+                          0x0101010101010101LL, 0x0000000000000000LL));
+    b = _mm256_cmpeq_epi8(_mm256_or_si256(b, _mm256_set1_epi64x(0x7fbfdfeff7fbfdfeLL)),
+                          _mm256_set1_epi64x(-1LL));
+    return _mm256_or_si256(b, _mm256_set1_epi8(1));
+}
+
 static inline __m256i fdot_iq2_xs(const uint8_t *p, const int8_t *xq) {
-    const uint8_t *qs = p + 2, *scales = p + 66;
+    const uint8_t *qs = p + 2;
+    const __m256i sv = scales_lh(p + 66);
     __m256i acc = _mm256_setzero_si256();
     for (int ib = 0; ib < 8; ib++) {
 #ifdef RC_GATHER
@@ -744,8 +777,7 @@ static inline __m256i fdot_iq2_xs(const uint8_t *p, const int8_t *xq) {
 #endif
         __m256i x = _mm256_loadu_si256((const __m256i *)(xq + 32 * ib));
         __m256i pr = _mm256_maddubs_epi16(g, _mm256_sign_epi8(x, sg));
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(
-            pr, SC2(2 * (scales[ib] & 0xf) + 1, 2 * (scales[ib] >> 4) + 1)));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pr, PICK(sv, ib)));
     }
     return acc;
 }
@@ -780,21 +812,54 @@ static inline __m256i fdot_iq2_xxs(const uint8_t *p, const int8_t *xq) {
     return acc;
 }
 
+/* IQ1_S: a weight is (g + delta) * scale with g in {-1, 0, 1} from a table
+ * and delta = +-1/8 for 32 weights at a time, so
+ *   8 * (block . x) = sum over the eight 32s of scale * (8 g . x +- sum of x)
+ * and the sums of x are already there (bs holds one per 16). All in
+ * integers, so this is the very number block_idot gives for the unpacked
+ * block. */
+static inline int32_t idot_iq1_s(const uint8_t *p, const int8_t *xq, const int16_t *bs) {
+    const uint8_t *qs = p + 2;
+    const __m128i qh = _mm_loadu_si128((const __m128i *)(p + 34));
+    /* 2s + 1 per 32 weights; times the sign of delta and that 32's sum of x */
+    const __m128i sc = _mm_or_si128(_mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qh, 12),
+                                                                 _mm_set1_epi16(7)), 1), _mm_set1_epi16(1));
+    const __m128i ng = _mm_srai_epi16(qh, 15);
+    const __m128i s32 = _mm_hadd_epi16(_mm_loadu_si128((const __m128i *)bs),
+                                       _mm_loadu_si128((const __m128i *)(bs + 8)));
+    const __m128i ex = _mm_madd_epi16(_mm_sub_epi16(_mm_xor_si128(sc, ng), ng), s32);
+    const __m128i sc8 = _mm_slli_epi16(sc, 3);
+    const __m256i sv = _mm256_set_m128i(sc8, sc8);
+    __m256i acc = _mm256_castsi128_si256(ex);
+    acc = _mm256_inserti128_si256(acc, _mm_setzero_si128(), 1);
+    for (int ib = 0; ib < 8; ib++) {
+        uint16_t h16;
+        memcpy(&h16, p + 34 + 2 * ib, 2);
+        const uint32_t h = h16;
+        const uint8_t *q = qs + 4 * ib;
+        const __m256i g = _mm256_set_epi64x(
+            (long long)iq1s_grid[q[3] | ((h >> 1) & 0x700)], (long long)iq1s_grid[q[2] | ((h << 2) & 0x700)],
+            (long long)iq1s_grid[q[1] | ((h << 5) & 0x700)], (long long)iq1s_grid[q[0] | ((h << 8) & 0x700)]);
+        const __m256i x = _mm256_loadu_si256((const __m256i *)(xq + 32 * ib));
+        const __m256i pr = _mm256_maddubs_epi16(_mm256_sign_epi8(g, g), _mm256_sign_epi8(x, g));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pr, PICK(sv, ib)));
+    }
+    return hsum_i32(acc);
+}
+
 static inline __m256i fdot_iq2_s(const uint8_t *p, const int8_t *xq) {
-    const uint8_t *qs = p + 2, *signs = p + 34, *qh = p + 66, *scales = p + 74;
+    const uint8_t *qs = p + 2, *signs = p + 34, *qh = p + 66;
+    const __m256i sv = scales_lh(p + 74);
     __m256i acc = _mm256_setzero_si256();
     for (int ib = 0; ib < 8; ib++) {
-        const uint8_t *q = qs + 4 * ib, *sn = signs + 4 * ib;
+        const uint8_t *q = qs + 4 * ib;
         const int h = qh[ib];
         __m256i g = _mm256_set_epi64x(
             (long long)iq2s_grid[q[3] | ((h << 2) & 0x300)], (long long)iq2s_grid[q[2] | ((h << 4) & 0x300)],
             (long long)iq2s_grid[q[1] | ((h << 6) & 0x300)], (long long)iq2s_grid[q[0] | ((h << 8) & 0x300)]);
-        __m256i sg = _mm256_set_epi64x((long long)sgn64[sn[3]], (long long)sgn64[sn[2]],
-                                       (long long)sgn64[sn[1]], (long long)sgn64[sn[0]]);
         __m256i x = _mm256_loadu_si256((const __m256i *)(xq + 32 * ib));
-        __m256i pr = _mm256_maddubs_epi16(g, _mm256_sign_epi8(x, sg));
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(
-            pr, SC2(2 * (scales[ib] & 0xf) + 1, 2 * (scales[ib] >> 4) + 1)));
+        __m256i pr = _mm256_maddubs_epi16(g, _mm256_sign_epi8(x, signs32(signs + 4 * ib)));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pr, PICK(sv, ib)));
     }
     return acc;
 }
@@ -882,12 +947,6 @@ static inline __m256i fdot_iq4_xs(const uint8_t *p, const int8_t *xq) {
  * sixteen is already known (it is computed once per input vector). The whole
  * row is added up in float lanes and reduced once at the end. */
 
-#define PK(k) { 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, \
-                2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1, 2*k, 2*k+1 }
-static const uint8_t k_pick[8][32] __attribute__((aligned(32))) =
-    { PK(0), PK(1), PK(2), PK(3), PK(4), PK(5), PK(6), PK(7) };
-#undef PK
-#define PICK(v, k) _mm256_shuffle_epi8(v, _mm256_load_si256((const __m256i *)k_pick[k]))
 
 static inline float hsum_ps8(__m256 v) {
     __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
@@ -1166,6 +1225,16 @@ static inline float row_dot(int type, const uint8_t *row, int64_t nb, int bsz,
         case T_IQ3_XXS: FUSED(fdot_iq3_xxs, 0.25f);
         case T_IQ3_S:   FUSED(fdot_iq3_s, 1.0f);
         case T_IQ4_XS:  FUSED(fdot_iq4_xs, 1.0f);
+        case T_IQ1_S:
+            if (g_fused_k) {              /* block by block, as the unpacker's route adds them */
+                for (int64_t b = 0; b < nb; b++) {
+                    const uint8_t *pb = row + b * bsz;
+                    const float v = (h2f(pb) * 0.125f) * (float)idot_iq1_s(pb, xq + b * 256, bs + b * 16);
+                    acc += v * xs[b];
+                }
+                return acc;
+            }
+            break;
         case T_Q2_K:    if (g_fused_k) return frow_q2_k(row, nb, xq, xs, bs); break;
         case T_Q3_K:    if (g_fused_k) return frow_q3_k(row, nb, xq, xs, bs); break;
         case T_Q4_K:    if (g_fused_k) return frow_q4_k(row, nb, xq, xs, bs); break;
@@ -1657,6 +1726,123 @@ static int moe_any_per(int tg, const uint8_t *wg, int tu, const uint8_t *wu,
     for (int e = 0; e < k; e++) qvec_free(&qh[e]);
     free(h);
     return rc;
+}
+
+/* Several matrices applied to one input as a single job for the cores: one
+ * hand-out and one wait instead of one per matrix, which is what a layer
+ * with six of them (two only a few rows tall) otherwise pays. Every row is
+ * computed exactly as gemv_any computes it. v256 / v32: scratch for the
+ * input rounded per 256 and per 32, as the formats in use need. */
+#define GX_MAX 8
+typedef struct { int n; int type[GX_MAX]; const uint8_t *w[GX_MAX]; int64_t rb[GX_MAX];
+                 int64_t first[GX_MAX + 1]; float *y[GX_MAX]; int64_t cols;
+                 const qvec *v[GX_MAX]; } gx_ctx;
+static void gx_run(void *p, int64_t lo, int64_t hi) {
+    const gx_ctx *c = (const gx_ctx *)p;
+    for (int i = 0; i < c->n; i++) {
+        const int64_t a = lo > c->first[i] ? lo : c->first[i];
+        const int64_t b = hi < c->first[i + 1] ? hi : c->first[i + 1];
+        for (int64_t r = a; r < b; r++) {
+            const int64_t rr = r - c->first[i];
+            c->y[i][rr] = row_dot_any(c->type[i], c->w[i] + rr * c->rb[i], c->cols, c->v[i]);
+        }
+    }
+}
+static int gemv_multi(int n, const int *type, const uint8_t *const *w, const int64_t *rows,
+                      float *const *y, int64_t cols, const float *x, qvec *v256, qvec *v32) {
+    int multi = n >= 2 && n <= GX_MAX && !g_bh_n;
+    if (!multi) {
+        for (int i = 0; i < n; i++)
+            if (gemv_any(type[i], w[i], rows[i], cols, x, NULL, y[i], v256)) return -1;
+        return 0;
+    }
+    gx_ctx c;
+    int did256 = 0, did32 = 0;
+    c.n = n; c.cols = cols; c.first[0] = 0;
+    v256->x = x; v32->x = x;
+    for (int i = 0; i < n; i++) {
+        const int g = elems_any(type[i]);
+        if (!g || cols % g) return -1;
+        if (type[i] >= 0 && g == 32 && !did32) { quantize_for(type[i], x, cols, v32); did32 = 1; }
+        if (type[i] >= 0 && g != 32 && !did256) { quantize_for(type[i], x, cols, v256); did256 = 1; }
+        c.type[i] = type[i]; c.w[i] = w[i]; c.y[i] = y[i];
+        c.rb[i] = row_bytes_any(type[i], cols);
+        c.v[i] = g == 32 ? v32 : v256;
+        c.first[i + 1] = c.first[i] + rows[i];
+    }
+    rc_pfor(c.first[n], pf_chunk(c.first[n]), gx_run, &c);
+    return 0;
+}
+
+/* NemoChonk's experts: no gate, `lat` wide in and out.
+ *   out = sum_j wt[j] * down_e( relu_sq(up_e x) ),  e = ex[j]
+ * The scratch (see nx_alloc) is the caller's, kept for the whole token. */
+typedef struct {
+    int tu, td, bu, bd, k; float lim;
+    const uint8_t *wu, *wd; int64_t n_ff, lat, nbx, nbh, urow, drow, uexp, dexp;
+    const int32_t *ei; const float *wi;
+    qvec xq; float *h; int8_t *hq; float *hs; int16_t *hb; float *out;
+} nx_ctx;
+static void nx_up(void *p, int64_t lo, int64_t hi) {
+    const nx_ctx *c = (const nx_ctx *)p;
+    for (int64_t j = lo; j < hi; j++) {
+        const int64_t e = j / c->n_ff, r = j - e * c->n_ff;
+        c->h[j] = relu_sq(row_dot(c->tu, c->wu + c->ei[e] * c->uexp + r * c->urow, c->nbx, c->bu,
+                                  c->xq.q, c->xq.s, c->xq.b), c->lim);
+    }
+}
+static void nx_quant(void *p, int64_t lo, int64_t hi) {
+    const nx_ctx *c = (const nx_ctx *)p;
+    for (int64_t e = lo; e < hi; e++)
+        quantize_x(c->h + e * c->n_ff, c->n_ff, c->hq + e * c->n_ff,
+                   c->hs + e * c->nbh, c->hb + e * c->nbh * 16);
+}
+static void nx_down(void *p, int64_t lo, int64_t hi) {
+    const nx_ctx *c = (const nx_ctx *)p;
+    for (int64_t r = lo; r < hi; r++) {
+        float acc = 0.0f;
+        for (int e = 0; e < c->k; e++) {
+            const float d = row_dot(c->td, c->wd + c->ei[e] * c->dexp + r * c->drow, c->nbh, c->bd,
+                                    c->hq + e * c->n_ff, c->hs + e * c->nbh, c->hb + e * c->nbh * 16);
+            acc += c->wi[e] * d;
+        }
+        c->out[r] = acc;
+    }
+}
+static void nx_free(nx_ctx *c) {
+    qvec_free(&c->xq); _mm_free(c->h); _mm_free(c->hq); free(c->hs); free(c->hb);
+}
+static int nx_alloc(nx_ctx *c, int64_t lat, int64_t n_ff, int k) {
+    memset(c, 0, sizeof *c);
+    int ok = qvec_alloc(&c->xq, lat);
+    c->h = (float *)_mm_malloc(sizeof(float) * (size_t)(k * n_ff + 16), 32);
+    c->hq = (int8_t *)_mm_malloc((size_t)(k * n_ff + 64), 32);
+    c->hs = (float *)malloc(sizeof(float) * (size_t)(k * (n_ff / 256 + 1)));
+    c->hb = (int16_t *)malloc(sizeof(int16_t) * (size_t)(k * (n_ff / 256 + 1) * 16));
+    return ok && c->h && c->hq && c->hs && c->hb;
+}
+/* 1 when these experts can go through nemo_moe: both stacks in a format
+ * with 256 weights to a block, and widths that are whole blocks */
+static int nx_can(int tu, int td, int64_t n_ff, int64_t lat) {
+    return tu >= 0 && td >= 0 && rc_block_elems(tu) == 256 && rc_block_elems(td) == 256 &&
+           n_ff > 0 && lat > 0 && n_ff % 256 == 0 && lat % 256 == 0;
+}
+static int nemo_moe(nx_ctx *c, int tu, const uint8_t *wu, int td, const uint8_t *wd,
+                    int n_expert, int64_t n_ff, int64_t lat, const float *x,
+                    const int32_t *ex, const float *wt, int k, float lim, float *out) {
+    for (int j = 0; j < k; j++) if (ex[j] < 0 || ex[j] >= n_expert) return -3;
+    c->tu = tu; c->td = td; c->bu = rc_block_bytes(tu); c->bd = rc_block_bytes(td);
+    c->k = k; c->lim = lim; c->wu = wu; c->wd = wd; c->n_ff = n_ff; c->lat = lat;
+    c->nbx = lat / 256; c->nbh = n_ff / 256;
+    c->urow = c->nbx * c->bu; c->drow = c->nbh * c->bd;
+    c->uexp = n_ff * c->urow; c->dexp = lat * c->drow;
+    c->ei = ex; c->wi = wt; c->out = out;
+    prefetch_experts(wu, c->uexp, wu, c->uexp, wd, c->dexp, ex, k);
+    quantize_x(x, lat, c->xq.q, c->xq.s, c->xq.b);
+    rc_pfor((int64_t)k * n_ff, 128, nx_up, c);
+    nx_quant(c, 0, k);
+    rc_pfor(lat, 8, nx_down, c);
+    return 0;
 }
 
 /* ------------------------------------------------------------------- gemm */
@@ -3717,6 +3903,31 @@ RC_API void rc_look_stats(int on, int64_t *out) {
 
 /* ----------------------------------------- NemoChonk (Mistral 5 Nano) */
 
+/* Where a NemoChonk token's time went, in seconds since the last reset:
+ *  0 looking ahead for experts   1 reading the streams   2 writing them
+ *  3 delta-net matrices   4 its convolution   5 its state   6 its output matrix
+ *  7 attention's q/k/v   8 attention and its output matrix
+ *  9 router   10 latent down   11 fetching experts   12 experts
+ * 13 latent up   14 shared expert   15 plain feed-forward   16 vocabulary head
+ * (each also counts towards the nearest of rc_prof's eight). */
+/* Which of the faster routes are taken (all by default); a test turns them
+ * off one at a time to compare with the plain ones they replace.
+ *  1 experts through nemo_moe   2 delta-net state four rows at a time
+ *  4 a layer's matrices on one input as one job   8 the convolution's SiLU
+ *  eight at a time
+ * Each gives the same numbers, bit for bit, as the route it replaces. */
+static int g_nemo_opt = 15;
+RC_API void rc_nemo_opt(int mask) { g_nemo_opt = mask; }
+
+#define NPROF_N 24
+static double g_nprof[NPROF_N];
+RC_API void rc_nemo_prof(double *out, int reset) {
+    if (out) memcpy(out, g_nprof, sizeof g_nprof);
+    if (reset) memset(g_nprof, 0, sizeof g_nprof);
+}
+#define NPROF(i, j) do { double t_ = rc_now(); g_nprof[i] += t_ - t0_; \
+                         g_prof[j] += t_ - t0_; t0_ = t_; } while (0)
+
 /* One token through one of its delta-net layers. As delta_layer, with these
  * differences: queries, keys and values come from three matrices; a token
  * writes n_rep key/value pairs per head, one after another, each with its own
@@ -3763,30 +3974,181 @@ static void nd_heads(void *p, int64_t lo, int64_t hi) {
     }
 }
 
+#ifdef RC_AVX2
+/* eight lanes added up in the order dotf adds them */
+static inline float hsum_seq(__m256 v) {
+    float t[8];
+    _mm256_storeu_ps(t, v);
+    return t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6] + t[7];
+}
+
+#define COMMA ,
+/* G rows of one head's matrix through a whole token: decay, the n_rep
+ * writes, and the read. A row's arithmetic is nd_heads' own, operation for
+ * operation; what changes is that each pass over the row does two things
+ * (the write of one key and the dot product with the next), and that G rows
+ * go side by side, so the adds of one row do not wait for each other.
+ * k0, v0: this head's first key and value; the next write's are kstep and
+ * vstep further on. dots[g]: row g . q. Written out for four rows and for
+ * one: with the sums in an array the compiler keeps them in memory, and
+ * each add then waits for the one before it to be stored and read back. */
+#define ND_ROWS(NAME, DECL, ZERO, FIRST, DIFF, STEP, OUT) \
+static inline void NAME(float *M, const int ds, const int r, const float decay, \
+        const float *k0, const size_t kstep, const float *v0, const size_t vstep, \
+        const float *beta, const float *q, float *dots) { \
+    const __m256 vd = _mm256_set1_ps(decay); \
+    DECL \
+    ZERO \
+    for (int i = 0; i < ds; i += 8) { \
+        const __m256 kv = _mm256_loadu_ps(k0 + i); \
+        FIRST \
+    } \
+    for (int s = 0; s < r; s++) { \
+        const float *k = k0 + (size_t)s * kstep; \
+        const float *kn = s + 1 < r ? k + kstep : q; \
+        const float *vs = v0 + (size_t)s * vstep; \
+        const float bt = beta[s]; \
+        DIFF \
+        ZERO \
+        for (int i = 0; i < ds; i += 8) { \
+            const __m256 kv = _mm256_loadu_ps(k + i), kq = _mm256_loadu_ps(kn + i); \
+            STEP \
+        } \
+    } \
+    OUT \
+}
+#define ND_FIRST(g) { float *mp = M + (size_t)(g) * ds + i; \
+    const __m256 mv = _mm256_mul_ps(_mm256_loadu_ps(mp), vd); \
+    _mm256_storeu_ps(mp, mv); a##g = _mm256_fmadd_ps(mv, kv, a##g); }
+#define ND_DIFF(g) const __m256 d##g = _mm256_set1_ps((vs[g] - hsum_seq(a##g)) * bt);
+#define ND_STEP(g) { float *mp = M + (size_t)(g) * ds + i; \
+    const __m256 mv = _mm256_fmadd_ps(d##g, kv, _mm256_loadu_ps(mp)); \
+    _mm256_storeu_ps(mp, mv); a##g = _mm256_fmadd_ps(mv, kq, a##g); }
+ND_ROWS(nd_rows4,
+        __m256 a0 COMMA a1 COMMA a2 COMMA a3;,
+        a0 = a1 = a2 = a3 = _mm256_setzero_ps();,
+        ND_FIRST(0) ND_FIRST(1) ND_FIRST(2) ND_FIRST(3),
+        ND_DIFF(0) ND_DIFF(1) ND_DIFF(2) ND_DIFF(3),
+        ND_STEP(0) ND_STEP(1) ND_STEP(2) ND_STEP(3),
+        dots[0] = hsum_seq(a0); dots[1] = hsum_seq(a1); dots[2] = hsum_seq(a2); dots[3] = hsum_seq(a3);)
+ND_ROWS(nd_rows1,
+        __m256 a0;,
+        a0 = _mm256_setzero_ps();,
+        ND_FIRST(0),
+        ND_DIFF(0),
+        ND_STEP(0),
+        dots[0] = hsum_seq(a0);)
+#undef ND_ROWS
+#undef ND_FIRST
+#undef ND_DIFF
+#undef ND_STEP
+
+static void nd_heads_fast(void *p, int64_t lo, int64_t hi) {
+    const nd_ctx *x = (const nd_ctx *)p;
+    const rc_model *m = x->m;
+    const rc_layer *ly = x->ly;
+    const int h = m->nk, ds = m->d_state, dv = m->dv, r = m->n_rep;
+    const int QD = h * ds, KD = QD * r;
+    const float oscale = 1.0f / sqrtf((float)ds);
+    for (int64_t hh = lo; hh < hi; hh++) {
+        const float al = x->al[hh] + ly->ssm_dt[hh];
+        float gexp = (al > 20.0f ? al : log1pf(expf(al))) * ly->ssm_a[hh];
+        if (m->decay_min < 0.0f) gexp = gexp < m->decay_min ? m->decay_min : (gexp > 0.0f ? 0.0f : gexp);
+        const float decay = expf(gexp);
+        float *M = ly->S + (size_t)hh * dv * ds, *oh = x->o + hh * dv;
+        const float *qh = x->cv + hh * ds;
+        const float *k0 = x->cv + QD + hh * ds, *v0 = x->cv + QD + KD + hh * dv;
+        float beta[8];
+        for (int s = 0; s < r; s++) beta[s] = 1.0f / (1.0f + expf(-x->ba[s * h + hh]));
+        int j = 0;
+        for (; j + 4 <= dv; j += 4)
+            nd_rows4(M + (size_t)j * ds, ds, r, decay, k0, (size_t)h * ds, v0 + j,
+                     (size_t)h * dv, beta, qh, oh + j);
+        for (; j < dv; j++)
+            nd_rows1(M + (size_t)j * ds, ds, r, decay, k0, (size_t)h * ds, v0 + j,
+                     (size_t)h * dv, beta, qh, oh + j);
+        float ss = 0.0f;
+        for (j = 0; j < dv; j++) {
+            oh[j] = oh[j] * oscale * siluf(x->z[hh * dv + j]);
+            ss += oh[j] * oh[j];
+        }
+        const float sc = 1.0f / sqrtf(ss / (float)dv + m->eps);
+        for (j = 0; j < dv; j++) oh[j] = oh[j] * sc * ly->ssm_norm[hh * dv + j];
+    }
+}
+#endif
+
+/* dl_conv, with the SiLU of a whole chunk worked out together (each value
+ * comes out as siluf gives it) */
+static void nd_conv(void *p, int64_t lo, int64_t hi) {
+    const dl_ctx *x = (const dl_ctx *)p;
+    const rc_layer *ly = x->ly;
+    const int kc = x->m->d_conv;
+    const float *qkv = x->qkv;
+    float *cv = x->cv;
+    for (int64_t c = lo; c < hi; c++) {
+        float *st = ly->conv_state + (size_t)c * (kc - 1);
+        const float *w = ly->conv + (size_t)c * kc;
+        float sum = qkv[c] * w[kc - 1];
+        for (int i = 0; i < kc - 1; i++) sum += st[i] * w[i];
+        for (int i = 0; i < kc - 2; i++) st[i] = st[i + 1];
+        st[kc - 2] = qkv[c];
+        cv[c] = sum;
+    }
+    int64_t c = lo;
+#ifdef RC_AVX2
+    const __m256 one = _mm256_set1_ps(1.0f), neg = _mm256_set1_ps(-0.0f);
+    for (; c + 8 <= hi; c += 8) {
+        const __m256 v = _mm256_loadu_ps(cv + c);
+        _mm256_storeu_ps(cv + c, _mm256_div_ps(v, _mm256_add_ps(one, exp256(_mm256_xor_ps(v, neg)))));
+    }
+#endif
+    for (; c < hi; c++) cv[c] = siluf(cv[c]);
+}
+
 static int nemo_delta(const rc_model *m, const rc_layer *ly, const float *x,
-                      float *out, float *wk, qvec *qv) {
+                      float *out, float *wk, qvec *qv, qvec *qv2) {
     const int E = m->n_embd, h = m->nk, ds = m->d_state, dv = m->dv, r = m->n_rep;
     const int QD = h * ds, KD = QD * r, VD = h * dv * r, cd = QD + KD + VD, val = h * dv;
     float *qkv = wk, *cv = qkv + cd, *z = cv + cd, *o = z + val;
     float ba[256 * 8], al[256];
-    int rc = gemv_any(ly->tq, ly->q, QD, E, x, NULL, qkv, qv);
-    if (!rc) rc = gemv_any(ly->tk, ly->k, KD, E, x, NULL, qkv + QD, qv);
-    if (!rc) rc = gemv_any(ly->tv, ly->v, VD, E, x, NULL, qkv + QD + KD, qv);
-    if (!rc) rc = gemv_any(ly->tz, ly->z, val, E, x, NULL, z, qv);
-    if (!rc) rc = gemv_any(ly->tba, ly->ba, (int64_t)h * r, E, x, NULL, ba, qv);
-    if (!rc) rc = gemv_any(ly->tal, ly->al, h, E, x, NULL, al, qv);
+    double t0_ = rc_now();
+    int rc = 0;
+    if (g_nemo_opt & 4) {                         /* all six as one job */
+        const int ty[6] = { ly->tq, ly->tk, ly->tv, ly->tz, ly->tba, ly->tal };
+        const uint8_t *const ws[6] = { ly->q, ly->k, ly->v, ly->z, ly->ba, ly->al };
+        const int64_t rows[6] = { QD, KD, VD, val, (int64_t)h * r, h };
+        float *const ys[6] = { qkv, qkv + QD, qkv + QD + KD, z, ba, al };
+        rc = gemv_multi(6, ty, ws, rows, ys, E, x, qv, qv2);
+    } else {
+        rc = gemv_any(ly->tq, ly->q, QD, E, x, NULL, qkv, qv);
+        if (!rc) rc = gemv_any(ly->tk, ly->k, KD, E, x, NULL, qkv + QD, qv);
+        if (!rc) rc = gemv_any(ly->tv, ly->v, VD, E, x, NULL, qkv + QD + KD, qv);
+        if (!rc) rc = gemv_any(ly->tz, ly->z, val, E, x, NULL, z, qv);
+        if (!rc) rc = gemv_any(ly->tba, ly->ba, (int64_t)h * r, E, x, NULL, ba, qv);
+        if (!rc) rc = gemv_any(ly->tal, ly->al, h, E, x, NULL, al, qv);
+    }
     if (rc) return rc;
+    NPROF(3, 1);
     dl_ctx dc = { m, ly, qkv, z, ba, cv, o };     /* the same short convolution */
-    rc_pfor(cd, 512, dl_conv, &dc);
+    rc_pfor(cd, 512, (g_nemo_opt & 8) ? nd_conv : dl_conv, &dc);
     for (int g = 0; g < h * (1 + r); g++) {        /* unit-length queries and keys */
         float *p = cv + (size_t)g * ds, ss = 0.0f;
         for (int j = 0; j < ds; j++) ss += p[j] * p[j];
         const float sc = 1.0f / sqrtf(ss + 1e-6f);
         for (int j = 0; j < ds; j++) p[j] *= sc;
     }
+    NPROF(4, 1);
     nd_ctx nc = { m, ly, cv, z, ba, al, o };
+#ifdef RC_AVX2
+    if ((g_nemo_opt & 2) && ds % 8 == 0) rc_pfor(h, 3, nd_heads_fast, &nc);
+    else
+#endif
     rc_pfor(h, 1, nd_heads, &nc);
-    return gemv_any(ly->to, ly->o, E, val, o, NULL, out, qv);
+    NPROF(5, 1);
+    rc = gemv_any(ly->to, ly->o, E, val, o, NULL, out, qv);
+    NPROF(6, 1);
+    return rc;
 }
 
 /* One token through the whole model. h0: its embedding [n_embd] (not
@@ -3827,9 +4189,17 @@ static int nemo_decode(const rc_model *m, const float *h0, int64_t pos, float *l
     float *R = (float *)_mm_malloc(sizeof(float) * (HE * 2 + (size_t)E * 4 + (size_t)A * 2
         + (size_t)KV * 2 + (size_t)F * 2 + (size_t)ne * 2 + (size_t)Lat * 2
         + (size_t)cd * 2 + (size_t)val * 2 + 512), 32);
-    qvec qv;
+    qvec qv, qv2;
+    nx_ctx nx;
+    int kmax = m->n_used > 64 ? 64 : m->n_used;
+    if (kmax > ne) kmax = ne;
+    if (kmax < 1) kmax = 1;
+    const int has_exp = m->n_expert > 0 && m->n_ff > 0;
     int ok = qvec_alloc(&qv, big);
-    if (!R || !ok) { _mm_free(R); qvec_free(&qv); return -2; }
+    ok = qvec_alloc(&qv2, big) && ok;
+    if (has_exp) ok = nx_alloc(&nx, Lat, m->n_ff, kmax) && ok;
+    else memset(&nx, 0, sizeof nx);
+    if (!R || !ok) { _mm_free(R); qvec_free(&qv); qvec_free(&qv2); nx_free(&nx); return -2; }
     float *Rt = R + HE, *x = Rt + HE, *routed = x + E, *ao = routed + E, *tmp = ao + E;
     float *q = tmp + E, *att = q + A, *k = att + A, *v = k + KV;
     float *fu = v + KV, *fa = fu + F, *probs = fa + F, *sel = probs + ne + 8;
@@ -3853,30 +4223,41 @@ static int nemo_decode(const rc_model *m, const float *h0, int64_t pos, float *l
                 xc_read_ahead((rc_xc *)fwd->xc, named, kn, 0);
             }
         }
-        PROF(3);
+        NPROF(0, 3);
         nemo_read(m, R, ly->ha_read, ly->attn_norm, x);
         if (ly->router) nemo_read(m, R, ly->hm_read, ly->pre_exp_norm, routed);
-        PROF(6);
+        NPROF(1, 6);
         if (ly->kind == 3) {
-            rc = nemo_delta(m, ly, x, ao, wk, &qv);
+            rc = nemo_delta(m, ly, x, ao, wk, &qv, &qv2);
             if (rc) break;
+            t0_ = rc_now();                        /* timed inside, parts 3 to 6 */
         } else {
-            rc = gemv_any(ly->tq, ly->q, A, E, x, NULL, q, &qv);
-            if (!rc) rc = gemv_any(ly->tk, ly->k, KV, E, x, NULL, k, &qv);
-            if (!rc) rc = gemv_any(ly->tv, ly->v, KV, E, x, NULL, v, &qv);
+            if (g_nemo_opt & 4) {
+                const int ty[3] = { ly->tq, ly->tk, ly->tv };
+                const uint8_t *const ws[3] = { ly->q, ly->k, ly->v };
+                const int64_t rows[3] = { A, KV, KV };
+                float *const ys[3] = { q, k, v };
+                rc = gemv_multi(3, ty, ws, rows, ys, E, x, &qv, &qv2);
+            } else {
+                rc = gemv_any(ly->tq, ly->q, A, E, x, NULL, q, &qv);
+                if (!rc) rc = gemv_any(ly->tk, ly->k, KV, E, x, NULL, k, &qv);
+                if (!rc) rc = gemv_any(ly->tv, ly->v, KV, E, x, NULL, v, &qv);
+            }
             if (rc) break;
+            NPROF(7, 1);
             rc_quant_rows(k, nkv, hd, ly->kq + pos * nkv * hd, ly->ks + pos * nkv);
             rc_quant_rows(v, nkv, hd, ly->vq + pos * nkv * hd, ly->vs + pos * nkv);
             rc = attn_impl(q, ly->kq, ly->ks, ly->vq, ly->vs, pos, 1, nh, nkv, hd,
                            1.0f / sqrtf((float)hd), 0, NULL, att);
             if (!rc) rc = gemv_any(ly->to, ly->o, E, A, att, NULL, ao, &qv);
             if (rc) break;
+            NPROF(8, 1);
         }
         nemo_write(m, R, ly->ha_mix, ly->ha_write, ao, Rt);
-        PROF(1);
+        NPROF(2, 1);
         if (!ly->ffn_norm) continue;               /* a layer with attention only */
         nemo_read(m, R, ly->hf_read, ly->ffn_norm, x);
-        PROF(6);
+        NPROF(1, 6);
         if (!ly->router) {
             const int nf = ly->n_ff_l;
             rc = gemv_any(ly->tu, ly->u, nf, E, x, NULL, fu, &qv);
@@ -3884,7 +4265,7 @@ static int nemo_decode(const rc_model *m, const float *h0, int64_t pos, float *l
             for (int j = 0; j < nf; j++) fa[j] = relu_sq(fu[j], m->relu_clamp);
             rc = gemv_any(ly->td, ly->d, E, nf, fa, NULL, tmp, &qv);
             if (rc) break;
-            PROF(4);
+            NPROF(15, 4);
         } else {
             int kk = m->n_used > 64 ? 64 : m->n_used;
             if (kk > ne) kk = ne;
@@ -3910,9 +4291,10 @@ static int nemo_decode(const rc_model *m, const float *h0, int64_t pos, float *l
             if (m->w_scale != 0.0f)
                 for (int j = 0; j < kk; j++) wts[j] *= m->w_scale;
             n_run += kk;
+            NPROF(9, 0);
             rc = gemv_any(ly->tld, ly->ld, Lat, E, routed, NULL, lat, &qv);
             if (rc) break;
-            PROF(0);
+            NPROF(10, 0);
             const uint8_t *eu = ly->u, *ed = ly->d;
             int32_t sx[64];
             const int32_t *eex = ex;
@@ -3925,15 +4307,20 @@ static int nemo_decode(const rc_model *m, const float *h0, int64_t pos, float *l
                 eex = sx; ene = xc->slots;
                 g_pf_skip = 1;
             }
-            PROF(2);
+            NPROF(11, 2);
+            if ((g_nemo_opt & 1) && nx.h && nx_can(ly->tu, ly->td, m->n_ff, Lat))
+                rc = nemo_moe(&nx, ly->tu, eu, ly->td, ed, ene, m->n_ff, Lat, lat,
+                              eex, wts, kk, m->relu_clamp, lo);
+            else
             rc = moe_any_per(ly->tu, eu, ly->tu, eu, ly->td, ed, NULL, NULL, NULL,
                              ene, m->n_ff, Lat, lat, 1, eex, wts, kk, 3, lo, m->n_ff);
             g_pf_skip = 0;
             if (rc) break;
-            PROF(4);
+            NPROF(12, 4);
             rms_norm(lo, ly->routed_norm, Lat, m->eps, lo);
             rc = gemv_any(ly->tlu, ly->lu, E, Lat, lo, NULL, tmp, &qv);
             if (rc) break;
+            NPROF(13, 7);
             const int fs = m->n_ff_sh;             /* the shared expert, on the feed-forward's own input */
             rc = gemv_any(ly->tsu, ly->su, fs, E, x, NULL, fu, &qv);
             if (rc) break;
@@ -3941,17 +4328,18 @@ static int nemo_decode(const rc_model *m, const float *h0, int64_t pos, float *l
             rc = gemv_any(ly->tsd, ly->sd, E, fs, fa, NULL, ao, &qv);
             if (rc) break;
             for (int j = 0; j < E; j++) tmp[j] += ao[j];
+            NPROF(14, 7);
         }
         nemo_write(m, R, ly->hf_mix, ly->hf_write, tmp, Rt);
-        PROF(7);
+        NPROF(2, 7);
     }
     if (rc == 0 && logits) {
         nemo_read(m, R, m->head_read, m->out_norm, x);
         rc = mat_mul(m->t_out, m->out, m->n_vocab, E, x, logits, &qv);
-        PROF(5);
+        NPROF(16, 5);
     }
     if (used) *used = n_run;
-    _mm_free(R); qvec_free(&qv);
+    _mm_free(R); qvec_free(&qv); qvec_free(&qv2); nx_free(&nx);
     return rc;
 }
 

@@ -45,9 +45,28 @@ NL = len(LAYERS)
 Q8 = gguf.GGMLQuantizationType.Q8_0
 
 
-def _build(tmp_path, rng, quantised=False, leave_out=""):
+def _packed_blocks(rng, typ, shape, spread):
+    """Random blocks of a packed format for a tensor of this shape, scaled
+    so the weights spread about `spread`, and the weights they stand for."""
+    import ctypes
+    lib = corelib.load()
+    nb, bsz = int(np.prod(shape)) // 256, lib.rc_block_bytes(typ)
+    raw = np.frombuffer(rng.bytes(nb * bsz), dtype=np.uint8).reshape(nb, bsz).copy()
+    out = np.empty(nb * 256, dtype=np.float32)
+    for d in (1.0, None):                 # once to see the spread, once at the right scale
+        raw[:, 0:2] = np.frombuffer(np.float16(d or spread / float(out.std())).tobytes(), dtype=np.uint8)
+        assert lib.rc_dequant(typ, raw.ctypes.data_as(ctypes.c_void_p), nb,
+                              out.ctypes.data_as(ctypes.c_void_p)) == 0
+    return (np.ascontiguousarray(raw.reshape(tuple(shape[:-1]) + (shape[-1] // 256 * bsz,))),
+            out.astype(np.float64).reshape(shape))
+
+
+def _build(tmp_path, rng, quantised=False, leave_out="", packed=None):
     """Write the model. quantised: the expert stacks in a packed format, so
-    that they can be read from the drive. Returns (path, float64 weights)."""
+    that they can be read from the drive. packed: (up, down), the formats
+    with 256 weights to a block to store the expert stacks in, as random
+    blocks (the widths must then be whole blocks). Returns (path, float64
+    weights)."""
     w = Writer("nemochonk")
     w.set(block_count=NL, context_length=4096, embedding_length=E,
           feed_forward_length=[FF if f == "plain" else 0 for _, f in LAYERS],
@@ -66,6 +85,11 @@ def _build(tmp_path, rng, quantised=False, leave_out=""):
     def mat(n, *shape, s=None, around=0.0):
         a = (around + rng.standard_normal(shape) * (s or 1.5 / np.sqrt(shape[-1]))).astype(np.float32)
         if leave_out and n.endswith(leave_out):
+            return
+        if packed and n.endswith("_exps.weight"):
+            typ = packed[0 if "_up_" in n else 1]
+            raw, W[n] = _packed_blocks(rng, typ, shape, s or 1.5 / np.sqrt(shape[-1]))
+            w.tensors.append((n, raw, typ))
             return
         if quantised and n.endswith("_exps.weight"):
             q = gguf.quants.quantize(a, Q8)

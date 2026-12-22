@@ -335,6 +335,8 @@ def load() -> Optional[ctypes.CDLL]:
     lib.rc_xc_ahead.argtypes = [vp, vp, vp]; lib.rc_xc_ahead.restype = None
     lib.rc_xc_stats.argtypes = [vp, vp, vp]; lib.rc_xc_stats.restype = None
     lib.rc_prof.argtypes = [vp, i32]; lib.rc_prof.restype = None
+    lib.rc_nemo_prof.argtypes = [vp, i32]; lib.rc_nemo_prof.restype = None
+    lib.rc_nemo_opt.argtypes = [i32]; lib.rc_nemo_opt.restype = None
     lib.rc_gemv_any.argtypes = [i32, vp, i64, i64, vp, vp, vp]
     lib.rc_gemv_any.restype = i32
     lib.rc_moe_any.argtypes = [i32, vp, i32, vp, i32, vp, vp, vp, vp, i32, i64,

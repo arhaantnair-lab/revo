@@ -84,8 +84,9 @@ class Writer:
         wr.add_array("tokenizer.ggml.token_type", [1] * vocab)
         wr.add_array("tokenizer.ggml.merges", ["t 0"])
         for name, data, quantised in self.tensors:
-            if quantised:
-                wr.add_tensor(name, data, raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+            if quantised:               # True: Q8_0; a number: that packed format
+                wr.add_tensor(name, data, raw_dtype=gguf.GGMLQuantizationType.Q8_0
+                              if quantised is True else gguf.GGMLQuantizationType(quantised))
             else:
                 wr.add_tensor(name, data)
         wr.write_header_to_file()
