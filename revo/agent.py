@@ -109,6 +109,12 @@ ones and what changed. If you could not finish something, say so plainly and why
 """
 
 
+def _unfinished(text: str) -> bool:
+    """True when a reply ends on a lead-in to something that never came."""
+    t = (text or "").strip()
+    return bool(t) and t[-1] in ":\u2026" or t.endswith("...")
+
+
 class Agent:
     def __init__(self, engine: Engine, cfg: Config, ctx: ContextManager,
                  tools: Optional[Registry] = None,
@@ -423,6 +429,7 @@ class Agent:
         # so the loop has to be broken from outside the model.
         seen_calls: dict[str, int] = {}
         steps = 0
+        nudges = 0
         while steps < max_steps:
             steps += 1
             self.steps += 1
@@ -473,6 +480,20 @@ class Agent:
                     full_text = self._XML_CALL.sub("", full_text).strip()
 
             await self.ctx.add_assistant(full_text, tool_calls=calls)
+
+            # A model sometimes announces its next action ("Let me write a
+            # version without pygame:") and then ends its turn without making
+            # the call. Seen on the 35B right after a failed code check. The
+            # reply is unfinished, so ask it to carry on instead of stopping.
+            if (not calls and tools and stop_reason != "length"
+                    and nudges < 2 and _unfinished(full_text)):
+                nudges += 1
+                await self.ctx.add_user(
+                    "You stopped before doing what you just announced. "
+                    "Do it now: make the tool call.")
+                yield Event("status", text="the model stopped mid-task; "
+                                           "asking it to carry on")
+                continue
 
             if not calls:
                 if stop_reason == "length":

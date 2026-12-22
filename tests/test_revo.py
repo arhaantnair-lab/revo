@@ -687,6 +687,34 @@ async def test_agent_falls_back_when_template_lacks_tool_support(tmp_path):
     agent.ctx.close()
 
 
+async def test_agent_carries_on_when_the_model_stops_after_announcing(tmp_path):
+    from revo.engine.base import ChatChunk
+    agent, eng = _dummy_agent(tmp_path)
+    eng.scripted = [
+        [ChatChunk(text="Let me create a version without pygame:"),
+         ChatChunk(done=True, stop_reason="stop")],
+        [ChatChunk(done=True, stop_reason="tool_calls",
+                   tool_calls=[{"id": "c1", "name": "list_dir",
+                                "arguments": '{"path": "."}'}])],
+        [ChatChunk(text="Done."), ChatChunk(done=True, stop_reason="stop")],
+    ]
+    events = [ev async for ev in agent.run("make a snake game")]
+    assert any(e.type == "tool_result" and e.name == "list_dir" for e in events)
+    assert events[-1].type == "done" and events[-1].text == "Done."
+    assert not eng.scripted
+    agent.ctx.close()
+
+
+async def test_agent_stops_asking_after_two_nudges(tmp_path):
+    from revo.engine.base import ChatChunk
+    agent, eng = _dummy_agent(tmp_path)
+    eng.scripted = [[ChatChunk(text="Next:"),
+                     ChatChunk(done=True, stop_reason="stop")] for _ in range(3)]
+    events = [ev async for ev in agent.run("go")]
+    assert events[-1].type == "done" and not eng.scripted
+    agent.ctx.close()
+
+
 async def test_agent_reports_truncation(tmp_path):
     from revo.engine.base import ChatChunk
     agent, eng = _dummy_agent(tmp_path, max_tokens=32)

@@ -278,6 +278,12 @@ async def _build_engine(cfg: Config, args, *, need_model: bool = True):
                     ui.info(f"running on the GPU: {fm._gpu.describe()}")
                 elif eng._gpu_worth_a_line(fm):
                     ui.info(f"running on the processor: {fm.gpu_note}")
+                if getattr(eng, "drafter", None) is not None:
+                    ui.info(f"drafting on ({eng.drafter.describe()}): guesses "
+                            f"tokens ahead, the model checks them; "
+                            f"REVO_DRAFT=0 turns it off")
+                for note in getattr(eng, "draft_notes", []):
+                    ui.info(f"drafting: {note}")
                 if getattr(fm, "xc_slots", 0):
                     if fm.xc_note:
                         ui.warn(fm.xc_note)
