@@ -589,7 +589,7 @@ async def _drive(agent, text: str, show_reasoning: bool = False) -> str:
 # ---------------------------------------------------------------------------
 SLASH_HELP = """
 /help              this list
-/model [name]      show the loaded model
+/model [name]      switch to a downloaded model; alone, list them
 /hub [info|add|rm|search] [model]   the model hub: sizes, download, delete
 /models            list every model and what is downloaded
 /plan              the launch plan and why it was chosen
@@ -839,6 +839,11 @@ async def cmd_chat(cfg: Config, args) -> int:
                 ui.info(f"/{word.lower()} from {src}")
                 text = expand_command(body, rest)
             else:
+                if word.lower() == "model" and rest.strip():
+                    got = await _switch_model(agent, cfg, args, rest.strip())
+                    if got is not None:
+                        agent, plan = got
+                    continue
                 if await _slash(agent, plan, cfg, text, args):
                     break
                 continue
@@ -850,6 +855,35 @@ async def cmd_chat(cfg: Config, args) -> int:
         await _drive(agent, text, args.show_reasoning)
     await _shutdown(agent)
     return 0
+
+
+async def _switch_model(agent, cfg: Config, args, name: str):
+    """/model <name>: close the loaded model and open another one that is
+    already downloaded. Returns (agent, plan), or None when nothing changed.
+    The conversation starts again: the new model has read none of it."""
+    try:
+        spec = M.resolve(name)
+    except KeyError:
+        ui.error(f"no model called {name!r}; /model lists the ones on the drive")
+        return None
+    if hub.find_local_spec(spec) is None:
+        ui.error(f"{spec.alias} is not downloaded; get it with:  revo pull {spec.alias}")
+        return None
+    old = getattr(args, "model", "")
+    await _shutdown(agent)                 # two big models do not fit at once
+    args.model = spec.alias
+    try:
+        new, plan = await _build_agent(cfg, args, interactive=True)
+    except BaseException as e:
+        ui.error(f"{spec.alias} did not start ({e}); going back")
+        args.model = old
+        new, plan = await _build_agent(cfg, args, interactive=True)
+    ui.banner(new.model_label, plan.ctx if plan else 0,
+              plan.backend if plan else "remote",
+              plan.predicted_tps if plan else 0.0,
+              remote=getattr(args, "remote", "") or cfg.remote)
+    ui.info("new conversation: this model has not read the earlier messages")
+    return new, plan
 
 
 async def _shutdown(agent) -> None:
@@ -1144,10 +1178,14 @@ async def _slash(agent, plan, cfg: Config, line: str, args) -> bool:
             r = await bench_mod.live_bench(agent.engine)
         ui.kv(r, "live throughput")
     elif cmd == "model":
-        ui.info(agent.model_label)
-        if rest:
-            ui.warn("switching models mid-session is not supported; restart "
-                    f"with:  revo chat --model {rest}")
+        ui.info(f"loaded: {agent.model_label}")
+        seen = set()
+        for alias, spec in sorted(M.REGISTRY.items(), key=lambda kv: kv[1].params_b):
+            if spec.kind != "embed" and spec.alias not in seen \
+                    and hub.find_local_spec(spec) is not None:
+                seen.add(spec.alias)
+                ui.info(f"  /model {spec.alias}")
+        ui.info("/model <name> switches to one of these; revo pull <name> gets another")
     else:
         ui.error(f"unknown command /{cmd}; try /help")
     return False
