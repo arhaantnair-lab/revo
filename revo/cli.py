@@ -220,6 +220,11 @@ async def _build_engine(cfg: Config, args, *, need_model: bool = True):
                 else:
                     ui.warn("this computer is on battery, so the processor is "
                             "held back: expect it slower until it is plugged in")
+            else:
+                from . import power
+                weak = power.weak_charger()
+                if weak:
+                    ui.warn(weak)
             cap = float(getattr(args, "ram", 0) or getattr(cfg, "ram_gb", 0) or 0)
             dv = str(getattr(args, "device", "") or "")
             if dv:
@@ -2047,6 +2052,15 @@ def cmd_doctor(cfg: Config, args) -> int:
             ui.info("  on some laptops this sensor is not the processor's and "
                     "never moves; revo also pauses when the processor's clock "
                     "collapses under load, which needs no sensor")
+    from . import power as _power
+    _bat = _power.battery()
+    _weak = _power.weak_charger(_bat)
+    if _weak:
+        ui.warn("power: " + _weak)
+        problems.append("the charger is giving the laptop little power")
+    elif _bat and _bat["mains"]:
+        ui.ok("power: on mains" + (f", the battery charging at {_bat['watts']:.0f} W"
+                                   if _bat["charging"] else ""))
 
     ui.console.print()
     ui.console.print("[bold]models[/]")

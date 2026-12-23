@@ -711,6 +711,18 @@ while reading a prompt too. `Ctrl-C` during a pause stops the reply.
   (`hold_back_pct` 100), and no rest because the processor's clock fell
   (`rest_when_slow` false; `revo config rest_when_slow true` brings that
   back for laptops with no usable thermometer).
+- **A weak charger is named.** A laptop fed less power than it wants holds
+  its processor far back and says nothing. Measured on the laptop this was
+  written on, the battery at 43% and charging at 4.9 W: all twelve threads
+  together did about twice the work of one, Qwen3.5-35B wrote 2.3 tokens a
+  second (14-17 on a good day) and read a prompt at 8 (28.7), and the engine
+  as it was weeks earlier ran at the same 2.3, so it was the machine and not
+  the code. No setting changes that, so revo says so when a model starts and
+  in `revo doctor` (Windows; the test is a battery under 80% charging at
+  under 10 W).
+- **Full speed is kept up while a long prompt is read.** The power settings
+  were looked after between tokens only, and a long prompt reports once per
+  512 tokens; they are now checked every five seconds during a read too.
 - **Pause at 95°C, carry on at 85°C.** `--max-temp 85` sets another pause
   mark (resume is 10 below), `--max-temp -1` never pauses; `temp_pause_c`
   and `temp_resume_c` in the config do the same permanently.

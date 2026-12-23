@@ -972,7 +972,25 @@ class CoreEngine(Engine):
 
         if report:
             report({"processed": keep, "total": total, "cache": keep})
-        logits = m.forward(todo, on_progress=on_progress)
+        # A long prompt is read 512 tokens at a time and reports only between
+        # those, a minute apart on a slow day; the system's power manager
+        # rewrites the full-speed settings more often than that. So they are
+        # looked after from the side while the reading goes on.
+        reading = threading.Event()
+
+        def keep_power() -> None:
+            while not reading.wait(5.0):
+                self._power_next = 0.0
+                self._keep_power()
+
+        if len(todo) >= 64:
+            self._power_next = 0.0
+            self._keep_power()
+            threading.Thread(target=keep_power, daemon=True).start()
+        try:
+            logits = m.forward(todo, on_progress=on_progress)
+        finally:
+            reading.set()
         self._cached = list(ids)
         return logits, keep
 

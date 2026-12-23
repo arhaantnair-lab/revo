@@ -298,3 +298,54 @@ def _reset_for_tests() -> None:
     global _plan, _lifted, _held
     _plan, _lifted, _held = None, False, 0
     _saved.clear()
+
+
+# -- the charger ----------------------------------------------------------
+class _BatteryState(ctypes.Structure):
+    _fields_ = [("ac", ctypes.c_ubyte), ("present", ctypes.c_ubyte),
+                ("charging", ctypes.c_ubyte), ("discharging", ctypes.c_ubyte),
+                ("spare", ctypes.c_ubyte * 3), ("tag", ctypes.c_ubyte),
+                ("max_mwh", ctypes.c_ulong), ("left_mwh", ctypes.c_ulong),
+                ("rate_mw", ctypes.c_long), ("seconds", ctypes.c_ulong),
+                ("alert1", ctypes.c_ulong), ("alert2", ctypes.c_ulong)]
+
+
+def battery() -> Optional[dict]:
+    """What the battery says of itself: on mains or not, charging or not,
+    how full (0-1) and the rate in watts (into it when charging). None
+    where there is no battery or no way to ask (not Windows)."""
+    if sys.platform != "win32" or _off():
+        return None
+    try:
+        st = _BatteryState()
+        pp = ctypes.WinDLL("powrprof")
+        if pp.CallNtPowerInformation(5, None, 0, ctypes.byref(st),
+                                     ctypes.sizeof(st)) != 0 or not st.present:
+            return None
+        return {"mains": bool(st.ac), "charging": bool(st.charging),
+                "full": st.left_mwh / st.max_mwh if st.max_mwh else 0.0,
+                "watts": abs(st.rate_mw) / 1000.0}
+    except Exception:
+        return None
+
+
+WEAK_WATTS = 10.0     # a laptop charger puts 25 W and more into a battery this empty
+WEAK_BELOW = 0.80     # above this every charger tapers off, so it says nothing
+
+
+def weak_charger(state: Optional[dict] = None) -> str:
+    """A line for the user when the charger is giving the laptop too little,
+    else "". Seen on the laptop this was written on: the battery at 43% and
+    charging at 4.9 W, and the processor held so low that all twelve threads
+    together did twice the work of one -- a model wrote 2.3 tokens a second
+    where it had written 14-17. No setting of ours changes that; the right
+    charger does. `state` is for the tests."""
+    b = battery() if state is None else state
+    if not b or not b.get("mains") or not b.get("charging"):
+        return ""
+    if b.get("full", 1.0) >= WEAK_BELOW or not 0.0 < b.get("watts", 0.0) < WEAK_WATTS:
+        return ""
+    return (f"the charger is giving this laptop little power (the battery is at "
+            f"{100 * b['full']:.0f}% and charging at only {b['watts']:.0f} W), and a "
+            f"laptop in that state usually holds its processor far back: if "
+            f"replies are slow, put it on its own full-power charger")

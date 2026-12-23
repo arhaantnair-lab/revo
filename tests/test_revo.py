@@ -2943,3 +2943,20 @@ def test_the_yolo_flag_is_taken_by_chat_and_run():
     assert p.parse_args(["chat", "--yolo"]).yolo is True
     assert p.parse_args(["run", "--yolo", "hi"]).yolo is True
     assert p.parse_args(["chat"]).yolo is False
+
+
+# ---------------------------------------------------------------------------
+# a charger that gives the laptop too little
+# ---------------------------------------------------------------------------
+def test_a_weak_charger_is_named_and_a_normal_one_is_not():
+    from revo import power
+    weak = {"mains": True, "charging": True, "full": 0.43, "watts": 4.9}
+    line = power.weak_charger(weak)
+    assert "5 W" in line and "43%" in line and "charger" in line
+    # a real charger, a nearly full battery (every charger tapers there),
+    # a battery that is not charging, and no mains at all: nothing to say
+    assert power.weak_charger(dict(weak, watts=38.0)) == ""
+    assert power.weak_charger(dict(weak, full=0.93)) == ""
+    assert power.weak_charger(dict(weak, charging=False, watts=0.0)) == ""
+    assert power.weak_charger(dict(weak, mains=False)) == ""
+    assert power.weak_charger({}) == ""
