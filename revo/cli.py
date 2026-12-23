@@ -604,6 +604,8 @@ SLASH_HELP = """
 /stats             context pressure, throughput, tool calls
 /tools             available tools
 /approve <mode>    ask | auto | readonly | deny
+/yolo [on|off]     stop asking before writes and commands (the same as
+                   /approve auto); /yolo off asks again
 /think <mode>      auto | always | never
 /filectx [tokens]  hold the model's window in a file instead of RAM: a much
                    larger window and less memory, but slower (e.g.
@@ -792,6 +794,9 @@ async def cmd_chat(cfg: Config, args) -> int:
               plan.backend if plan else "remote",
               plan.predicted_tps if plan else 0.0,
               remote=getattr(args, "remote", "") or cfg.remote)
+    if cfg.approval == "auto":
+        ui.info("yolo: writes and commands run without asking "
+                "(/yolo off asks again)")
 
     if args.prompt:
         first, attached = expand_at_mentions(" ".join(args.prompt))
@@ -996,7 +1001,20 @@ async def _slash(agent, plan, cfg: Config, line: str, args) -> bool:
                              quant=quant, limit=20, yes=False, fit=None,
                              dry_run=False, vision=False)
         await asyncio.to_thread(cmd_hub, cfg, ns)
+    elif cmd == "yolo":
+        # A plain /yolo flips it, so the same word turns it back off.
+        on = (rest.lower() not in ("off", "no", "0", "false") if rest
+              else cfg.approval != "auto")
+        cfg.approval = agent.cfg.approval = "auto" if on else "ask"
+        agent.approver = None if on else ui.ask_approval
+        if on:
+            ui.ok("yolo on: writes and commands run without asking "
+                  "(/yolo off asks again)")
+        else:
+            ui.ok("yolo off: asking before each write or command")
     elif cmd == "approve":
+        if rest == "yolo":
+            rest = "auto"
         if rest in ("ask", "auto", "readonly", "deny"):
             cfg.approval = rest
             agent.cfg.approval = rest
@@ -2262,6 +2280,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="pause generating when the machine reaches this "
                              "temperature in °C and carry on once it is 10 "
                              "below. Default 92; -1 never pauses")
+        sp.add_argument("--yolo", action="store_true",
+                        help="never ask before a write or a command (the "
+                             "same as approval mode 'auto'). The short list "
+                             "of unrecoverable commands is still refused, "
+                             "and file tools stay inside the working folder")
         sp.add_argument("--experts", type=int, default=0,
                         help="mixture-of-experts models: experts to run per "
                              "token (fewer is faster and less accurate)")
@@ -2400,6 +2423,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     cfg = Config.load()
     if getattr(args, "remote", ""):
         cfg.remote = args.remote
+    if getattr(args, "yolo", False):
+        cfg.approval = "auto"
 
     cmd = args.cmd or "chat"
     sync = {"hw": cmd_hw, "plan": cmd_plan, "models": cmd_models,

@@ -190,7 +190,7 @@ Inside the terminal chat, `/hub` shows the same hub: `/hub info 30b`,
 | `revo doctor` | diagnose the installation |
 | `revo sessions` | past sessions and memory stats |
 
-In chat, `/help` lists all 20 slash commands (`/plan`, `/stats`, `/approve`,
+In chat, `/help` lists all 24 slash commands (`/plan`, `/stats`, `/approve`,
 `/think`, `/compact`, `/recall`, `/resume`, `/diff`, `/init`, `/commands`,
 `/hooks`, `/mcp`, `/bench`, …), and your own on top of those.
 
@@ -1472,7 +1472,9 @@ the system prompt, so conventions and build commands survive across sessions.
 `revo config set approval <mode>` or `/approve <mode>`:
 
 - `ask` *(default)* — confirm each write or command, with `always` to stop asking
-- `auto` — no prompts
+- `auto` — no prompts. This is yolo mode: `revo --yolo` starts a session in
+  it, `/yolo` switches it on and off inside a chat, and
+  `revo config set approval auto` makes it the default
 - `readonly` — reads and provably-read-only commands only
 - `deny` — no tools at all
 

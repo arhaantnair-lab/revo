@@ -2907,3 +2907,39 @@ def test_without_a_terminal_text_goes_straight_out(monkeypatch):
     assert not r.live
     assert r.finish(render_markdown=False) == "one two\nthree"
     assert out.getvalue() == "one two\nthree\n"
+
+
+# ---------------------------------------------------------------------------
+# yolo mode
+# ---------------------------------------------------------------------------
+def test_yolo_switches_asking_off_and_back_on():
+    import asyncio
+    from types import SimpleNamespace
+    import revo.cli as cli
+    from revo.config import Config
+    cfg = Config()
+    cfg.approval = "ask"
+    agent = SimpleNamespace(cfg=cfg, approver=cli.ui.ask_approval)
+
+    def go(line):
+        asyncio.run(cli._slash(agent, None, cfg, line, None))
+
+    go("/yolo")
+    assert cfg.approval == "auto" and agent.approver is None
+    go("/yolo")                       # the same word turns it back off
+    assert cfg.approval == "ask" and agent.approver is cli.ui.ask_approval
+    go("/yolo on")
+    go("/yolo on")                    # saying "on" twice stays on
+    assert cfg.approval == "auto" and agent.approver is None
+    go("/yolo off")
+    assert cfg.approval == "ask" and agent.approver is cli.ui.ask_approval
+    go("/approve yolo")
+    assert cfg.approval == "auto" and agent.approver is None
+
+
+def test_the_yolo_flag_is_taken_by_chat_and_run():
+    import revo.cli as cli
+    p = cli.build_parser()
+    assert p.parse_args(["chat", "--yolo"]).yolo is True
+    assert p.parse_args(["run", "--yolo", "hi"]).yolo is True
+    assert p.parse_args(["chat"]).yolo is False
