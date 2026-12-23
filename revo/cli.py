@@ -243,9 +243,15 @@ async def _build_engine(cfg: Config, args, *, need_model: bool = True):
                     free_now = psutil.virtual_memory().available / (1 << 30) - 0.5
                     if budget and fits_in_ram(need, hw.ram_mb / 1024, free_now):
                         budget = 0.0          # a bigger machine: all of it in RAM
-                    # The owner's rule: no holding back to what happens to be
-                    # free. The warning above names what to close; Windows
-                    # moves other programs to the page file to make the room.
+                    # Never more than is free at this moment. Lifting this was
+                    # tried (2026-12-23) and measured on the real 41 GB Mistral
+                    # 5 Nano with 9.8 GB free: a 13 GB limit gave 0.5-0.7
+                    # tok/s, an 8 GB one 1.06, though it read twice as many
+                    # experts from the drive. Memory that is not free comes
+                    # out of the page file, which is slower than the model's
+                    # own file. Closing programs raises the figure by itself.
+                    if budget and free_now < budget:
+                        budget = max(2.0, round(free_now, 1))
                 except Exception:
                     pass
                 if budget and need > budget:

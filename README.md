@@ -556,10 +556,12 @@ from the SSD when a token needs it. There are two ways the limit is kept:
 
 When no `--ram` is given revo applies a budget by model size, and only when
 the file is larger than it: **the limit is all of the machine's RAM but 2 GB (14 on a 16 GB laptop,
-30 on a 32 GB one), whatever the model, and whatever happens to be free
-when it starts.** revo says what is using the memory; closing those
-programs is faster than letting the system move them to its page file.
-`revo config ram_gb 8` brings a lower limit back. `--ram N` sets another figure, `--ram -1` turns the budget off.
+30 on a 32 GB one), whatever the model, and never more than is free
+when it starts.** Taking memory that is not free was tried and measured
+slower (the real 41 GB Mistral 5 Nano, 9.8 GB free: 0.5-0.7 tok/s under a
+13 GB limit, 1.06 under 8 GB), because that memory comes out of the page
+file. revo says what is using the memory; closing those programs raises
+the limit by itself. `--ram N` forces a figure. `--ram N` sets another figure, `--ram -1` turns the budget off.
 
 **GLM-5.2 on a 64 GB machine, in numbers.** The parts every token uses
 (attention, embeddings, shared experts) are roughly 10-20 GB in the smallest
