@@ -592,6 +592,7 @@ SLASH_HELP = """
 /model [name]      switch to a downloaded model; alone, list them
 /hub [info|add|rm|search] [model]   the model hub: sizes, download, delete
 /models            list every model and what is downloaded
+/models switch     pick a downloaded model from a numbered list and switch to it
 /plan              the launch plan and why it was chosen
 /stats             context pressure, throughput, tool calls
 /tools             available tools
@@ -839,6 +840,32 @@ async def cmd_chat(cfg: Config, args) -> int:
                 ui.info(f"/{word.lower()} from {src}")
                 text = expand_command(body, rest)
             else:
+                sw = rest.strip().split(None, 1)
+                if word.lower() == "models" and sw and sw[0].lower() == "switch":
+                    # /models switch [name or number]: pick from what is downloaded
+                    have = _downloaded_models()
+                    pick = sw[1].strip() if len(sw) > 1 else ""
+                    if not pick:
+                        for i, a in enumerate(have, 1):
+                            ui.info(f"  {i}. {a}" + ("   (loaded)" if a == getattr(
+                                plan.model if plan else None, "alias", "") else ""))
+                        try:
+                            ask = "number or name (Enter to cancel): "
+                            pick = (await session.prompt_async(ask) if session is not None
+                                    else await loop.run_in_executor(None, lambda: input(ask))).strip()
+                        except (EOFError, KeyboardInterrupt):
+                            pick = ""
+                    if pick.isdigit():
+                        if not 1 <= int(pick) <= len(have):
+                            ui.error(f"there is no number {pick}; "
+                                     f"/models switch lists 1 to {len(have)}")
+                            continue
+                        pick = have[int(pick) - 1]
+                    if pick:
+                        got = await _switch_model(agent, cfg, args, pick)
+                        if got is not None:
+                            agent, plan = got
+                    continue
                 if word.lower() == "model" and rest.strip():
                     got = await _switch_model(agent, cfg, args, rest.strip())
                     if got is not None:
@@ -855,6 +882,16 @@ async def cmd_chat(cfg: Config, args) -> int:
         await _drive(agent, text, args.show_reasoning)
     await _shutdown(agent)
     return 0
+
+
+def _downloaded_models() -> list[str]:
+    """Names of the chat models on the drive, smallest first."""
+    out = []
+    for _, spec in sorted(M.REGISTRY.items(), key=lambda kv: kv[1].params_b):
+        if spec.kind != "embed" and spec.alias not in out \
+                and hub.find_local_spec(spec) is not None:
+            out.append(spec.alias)
+    return out
 
 
 async def _switch_model(agent, cfg: Config, args, name: str):
@@ -1179,12 +1216,8 @@ async def _slash(agent, plan, cfg: Config, line: str, args) -> bool:
         ui.kv(r, "live throughput")
     elif cmd == "model":
         ui.info(f"loaded: {agent.model_label}")
-        seen = set()
-        for alias, spec in sorted(M.REGISTRY.items(), key=lambda kv: kv[1].params_b):
-            if spec.kind != "embed" and spec.alias not in seen \
-                    and hub.find_local_spec(spec) is not None:
-                seen.add(spec.alias)
-                ui.info(f"  /model {spec.alias}")
+        for a in _downloaded_models():
+            ui.info(f"  /model {a}")
         ui.info("/model <name> switches to one of these; revo pull <name> gets another")
     else:
         ui.error(f"unknown command /{cmd}; try /help")
