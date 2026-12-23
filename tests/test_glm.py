@@ -253,7 +253,7 @@ def test_expert_cache_gives_the_same_answers_in_fixed_memory(tmp_path, monkeypat
 
 def test_ram_budget_for_the_very_large_class():
     from revo.native.ramcap import ram_budget_gb
-    assert ram_budget_gb(744, 16) == 12.0               # never more than RAM - 4
+    assert ram_budget_gb(744, 16) == 14.0               # all but 2, on any machine
     assert ram_budget_gb(744, 32) == 30.0               # above 20 GB: all but 2
     assert ram_budget_gb(744, 64) == 62.0
     assert ram_budget_gb(744, 128) == 126.0

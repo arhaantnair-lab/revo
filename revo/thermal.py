@@ -227,7 +227,10 @@ class ThermalGuard:
                  every: float = 2.0, read: Callable[[], Reading] = read,
                  sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic,
-                 on_mains: Optional[Callable[[], bool]] = None):
+                 on_mains: Optional[Callable[[], bool]] = None,
+                 rest_when_slow: bool = True):
+        # False: heat is the only reason to rest; a slow clock is left alone
+        self.rest_when_slow = bool(rest_when_slow)
         self.pause_c = float(pause_c)
         # the resume mark must sit below the pause mark, or it would flap
         self.resume_c = min(float(resume_c), self.pause_c - 3.0)
@@ -281,7 +284,7 @@ class ThermalGuard:
         fresh = now - self._last_check <= self.every * 3
         self._last_check = now
         stalled = False
-        if r.speed_pct is not None and fresh:
+        if r.speed_pct is not None and fresh and self.rest_when_slow:
             low = r.speed_pct < self.best_speed * self.stall_ratio
             if not low and r.speed_pct < self.stall_floor:
                 low = bool(self._on_mains())     # on battery a slow clock is policy

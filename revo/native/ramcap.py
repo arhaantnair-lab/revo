@@ -74,7 +74,6 @@ def ram_budget_gb(params_b: float, ram_gb: float) -> float:
     """
     if params_b <= 0 or ram_gb <= 0:
         return 0.0
-    if ram_gb > 20:
-        return round(ram_gb - 2.0, 1)
-    want = min(8.0, max(2.0, params_b * 0.45)) if params_b < 20 else 12.0
-    return round(min(want, max(2.0, ram_gb - 4.0)), 1)
+    # The owner's later rule (2026-12-23): do not hold the RAM back on a
+    # small machine either. All of it but 2 GB, whatever the model.
+    return round(max(2.0, ram_gb - 2.0), 1)

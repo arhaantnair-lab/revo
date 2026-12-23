@@ -189,7 +189,7 @@ class NativeEngine(Engine):
                 raise RuntimeError(
                     f"prompt is {len(ids)} tokens but the context is "
                     f"{self.model.n_ctx}")
-            n_max = max(1, min(params.max_tokens, budget))
+            n_max = max(1, min(params.max_tokens, budget) if params.max_tokens > 0 else budget)
 
             sampler = Sampler(
                 temperature=params.temperature, top_p=params.top_p,

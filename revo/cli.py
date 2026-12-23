@@ -243,8 +243,9 @@ async def _build_engine(cfg: Config, args, *, need_model: bool = True):
                     free_now = psutil.virtual_memory().available / (1 << 30) - 0.5
                     if budget and fits_in_ram(need, hw.ram_mb / 1024, free_now):
                         budget = 0.0          # a bigger machine: all of it in RAM
-                    if budget and free_now < budget:
-                        budget = max(2.0, round(free_now, 1))
+                    # The owner's rule: no holding back to what happens to be
+                    # free. The warning above names what to close; Windows
+                    # moves other programs to the page file to make the room.
                 except Exception:
                     pass
                 if budget and need > budget:
@@ -2018,7 +2019,7 @@ def cmd_doctor(cfg: Config, args) -> int:
     else:
         ui.ok(f"temperature: {thermal.describe(reading)}; revo pauses at "
               f"{cfg.temp_pause_c:g}°C and carries on at {cfg.temp_resume_c:g}°C")
-        if sys.platform == "win32":
+        if sys.platform == "win32" and cfg.rest_when_slow:
             ui.info("  on some laptops this sensor is not the processor's and "
                     "never moves; revo also pauses when the processor's clock "
                     "collapses under load, which needs no sensor")

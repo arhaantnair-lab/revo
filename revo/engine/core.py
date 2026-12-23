@@ -345,12 +345,13 @@ class CoreEngine(Engine):
         from .. import power
         from ..thermal import _on_mains
         self.guard = ThermalGuard(
-            pause_c=float(getattr(cfg, "temp_pause_c", 92.0) or 0.0),
-            resume_c=float(getattr(cfg, "temp_resume_c", 80.0) or 0.0),
+            pause_c=float(getattr(cfg, "temp_pause_c", 95.0) or 0.0),
+            resume_c=float(getattr(cfg, "temp_resume_c", 85.0) or 0.0),
+            rest_when_slow=bool(getattr(cfg, "rest_when_slow", False)),
             # with the battery settings lifted, a slow clock on battery
             # means what it means on mains
             on_mains=lambda: _on_mains() or power.lifted())
-        pct = int(getattr(cfg, "hold_back_pct", 90) or 0)
+        pct = int(getattr(cfg, "hold_back_pct", 100) or 0)
         if 0 < pct < 100:
             def hold() -> None:
                 if power.hold_back(pct):
@@ -990,7 +991,8 @@ class CoreEngine(Engine):
                 raise RuntimeError(
                     f"prompt is {len(ids):,} tokens but the context is "
                     f"{self.model.n_ctx:,}")
-            n_max = max(1, min(params.max_tokens, budget))
+            # no limit of its own (0): a reply ends when the model ends it
+            n_max = max(1, min(params.max_tokens, budget) if params.max_tokens > 0 else budget)
             sampler = Sampler(
                 temperature=params.temperature, top_p=params.top_p,
                 top_k=params.top_k, min_p=params.min_p,

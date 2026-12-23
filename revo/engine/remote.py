@@ -85,7 +85,7 @@ class RemoteEngine(Engine):
             "top_k": params.top_k,
             "min_p": params.min_p,
             "repeat_penalty": params.repeat_penalty,
-            "max_tokens": params.max_tokens,
+            "max_tokens": params.max_tokens if params.max_tokens > 0 else None,
             "stop": params.stop or None,
             "tools": tools or None,
             "tool_choice": "auto" if tools else None,

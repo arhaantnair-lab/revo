@@ -498,8 +498,10 @@ class Agent:
             if not calls:
                 if stop_reason == "length":
                     yield Event("status",
-                                text=f"output hit the {self.cfg.max_tokens}-token "
-                                     f"limit and was cut off; ask me to continue")
+                                text=(f"output hit the {self.cfg.max_tokens}-token "
+                                      f"limit" if self.cfg.max_tokens > 0 else
+                                      "the context filled up")
+                                + " and was cut off; ask me to continue")
                 yield Event("done", text=full_text,
                             data={"steps": steps, "stop_reason": stop_reason})
                 return

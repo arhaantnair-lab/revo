@@ -555,10 +555,11 @@ from the SSD when a token needs it. There are two ways the limit is kept:
   in their portable form here, and untested.
 
 When no `--ram` is given revo applies a budget by model size, and only when
-the file is larger than it: **the limit follows the machine. Above 20 GB of RAM it is all of it but
-2 GB (30 on a 32 GB laptop, 62 on a 64 GB one), whatever the model. On a
-machine of up to 20 GB a 30B or larger model gets 12 GB. Either way it never
-takes more than is free when it starts.** `--ram N` sets another figure, `--ram -1` turns the budget off.
+the file is larger than it: **the limit is all of the machine's RAM but 2 GB (14 on a 16 GB laptop,
+30 on a 32 GB one), whatever the model, and whatever happens to be free
+when it starts.** revo says what is using the memory; closing those
+programs is faster than letting the system move them to its page file.
+`revo config ram_gb 8` brings a lower limit back. `--ram N` sets another figure, `--ram -1` turns the budget off.
 
 **GLM-5.2 on a 64 GB machine, in numbers.** The parts every token uses
 (attention, embeddings, shared experts) are roughly 10-20 GB in the smallest
@@ -703,7 +704,12 @@ the same token once it has cooled. Nothing is lost and the answer is the
 same; the wait is not counted in the tokens-per-second figure. It applies
 while reading a prompt too. `Ctrl-C` during a pause stops the reply.
 
-- **Pause at 92°C, carry on at 80°C.** `--max-temp 85` sets another pause
+- **Heat is the only reason it rests.** No token limit per reply
+  (`max_tokens` 0), no limit on the processor after a rest
+  (`hold_back_pct` 100), and no rest because the processor's clock fell
+  (`rest_when_slow` false; `revo config rest_when_slow true` brings that
+  back for laptops with no usable thermometer).
+- **Pause at 95°C, carry on at 85°C.** `--max-temp 85` sets another pause
   mark (resume is 10 below), `--max-temp -1` never pauses; `temp_pause_c`
   and `temp_resume_c` in the config do the same permanently.
 - **Where the temperature comes from** (no administrator rights needed):

@@ -54,11 +54,12 @@ class Config:
     core_threads: int = 0            # revo engine threads; 0 = physical cores
     experts: int = 0                 # MoE experts per token; 0 = the model's own
     ram_gb: float = 0.0              # hard cap on revo's RAM (Windows); 0 = none
-    temp_pause_c: float = 92.0       # pause generating at this temperature; 0 = never
-    temp_resume_c: float = 80.0      # ... and carry on once back down to this
+    temp_pause_c: float = 95.0       # rest only when it is this hot; 0 = never
+    temp_resume_c: float = 85.0      # ... and carry on once back down to this
+    rest_when_slow: bool = False     # also rest when the processor clock collapses (no thermometer needed)
     device: str = "auto"             # auto, cpu or gpu: where the model is computed
     battery_full_speed: bool = True  # on battery, run the processor as on mains
-    hold_back_pct: int = 90          # after a pause for heat, limit it to this; 100 = no limit
+    hold_back_pct: int = 100         # after a pause for heat, limit the processor to this; 100 = no limit
     draft: bool = True               # guess tokens ahead for the model to check (never changes the reply)
     draft_model: str = ""            # a small model with the same tokenizer that drafts: a path or a name
     draft_threads: int = 0           # threads its passes use; 0 = as many as the model
@@ -85,7 +86,7 @@ class Config:
     top_k: int = 20
     min_p: float = 0.0
     repeat_penalty: float = 1.05
-    max_tokens: int = 4096
+    max_tokens: int = 0              # tokens per reply; 0 = no limit (the context is the only bound)
     reasoning: str = "auto"         # auto | always | never  (Qwen3 /think)
 
     # --- context ---------------------------------------------------------
