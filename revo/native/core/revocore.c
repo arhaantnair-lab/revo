@@ -38,6 +38,30 @@
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__) && !defined(RC_PORTABLE)
 #define RC_AVX2 1
 #include <immintrin.h>
+#elif defined(__aarch64__) && !defined(RC_PORTABLE) && \
+      defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define RC_NEON 1
+#include <arm_neon.h>
+#endif
+/* Hand-written kernels, of either kind, are never used on trust. Each has a
+ * plain-C twin (portable.h, built into this file under pc_ names), is
+ * compared with it when the core loads, and is replaced by it if the two
+ * disagree: selfcheck.h. */
+#if defined(RC_AVX2) || defined(RC_NEON)
+#define RC_SIMD 1
+#define RC_TWINS 1
+#endif
+/* The twins give the portable build's numbers to the bit. On x86 that build
+ * has no fused multiply-add, so here they are compiled without it too. */
+#if defined(RC_AVX2) && defined(__clang__)
+#define RC_TWINS_BEGIN _Pragma("STDC FP_CONTRACT OFF")
+#define RC_TWINS_END _Pragma("STDC FP_CONTRACT DEFAULT")
+#elif defined(RC_AVX2) && defined(__GNUC__)
+#define RC_TWINS_BEGIN _Pragma("GCC push_options") _Pragma("GCC target(\"no-fma\")")
+#define RC_TWINS_END _Pragma("GCC pop_options")
+#else
+#define RC_TWINS_BEGIN
+#define RC_TWINS_END
 #endif
 #ifdef _OPENMP
 #include <omp.h>
@@ -94,6 +118,21 @@ RC_API int rc_block_bytes(int type) {
     }
 }
 
+#ifdef RC_SIMD
+static void simd_boot(void);         /* checks every kernel, once: selfcheck.h */
+/* --------------------------------------------------------------- dispatch
+ * Which kernels are in use. 1: the hand-written one. 0: its plain-C twin,
+ * because the kernel failed the check when the core loaded, was never
+ * written for this processor, or was turned off (REVO_SIMD=0, REVO_NEON=0).
+ * 2: the hand-written one made to give wrong answers, which only a test
+ * asks for, to see the check catch it. Anything but 1 leaves the fast path
+ * through one branch into a function kept out of line. */
+enum { SK_QUANT, SK_QUANT32, SK_IDOT, SK_ROWK, SK_DOTF, SK_RMS, SK_IDOT16, SK_MIX, SK_EXPSUM, SK_EXP, SK_N };
+static int g_sk[SK_N];
+static int g_row[64];               /* row kernels, by matrix type */
+#define SK_ON(i) __builtin_expect(g_sk[i] == 1, 1)
+#define ROW_ON(t) __builtin_expect(g_row[(t) & 63] == 1, 1)
+#endif
 #ifdef RC_AVX2
 /* One block, unpacked.  weight[j] = mult * sc[j/16] * q[j] + mmult * mn[j/16] */
 typedef struct {
@@ -122,17 +161,23 @@ RC_API int rc_init(void) {
         g_ready = 1;
     }
     __builtin_cpu_init();
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")
-        && __builtin_cpu_supports("f16c") ? 1 : 0;
+    if (!(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")
+          && __builtin_cpu_supports("f16c"))) return 0;
+    simd_boot();
+    return 1;
 }
+#elif defined(RC_NEON)
+RC_API int rc_init(void) { simd_boot(); return 1; }
 #else
 RC_API int rc_init(void) { return 1; }
 #endif
 
-/* 1 = hand-written AVX2 kernels, 0 = portable C */
+/* 1 = hand-written AVX2 kernels, 2 = hand-written NEON kernels, 0 = portable C */
 RC_API int rc_kernels(void) {
-#ifdef RC_AVX2
+#if defined(RC_AVX2)
     return 1;
+#elif defined(RC_NEON)
+    return 2;
 #else
     return 0;
 #endif
@@ -335,6 +380,18 @@ static void rc_pfor(int64_t n, int64_t chunk, rc_pf fn, void *ctx) {
         fn(ctx, 0, n);
         return;
     }
+#if defined(__APPLE__)
+    {   /* the calling thread does a share of every job; on a Mac it too has
+         * to say its work is being waited for, or it may be put on an
+         * efficiency core while the workers have the fast ones. Once per
+         * thread; a refusal changes nothing. */
+        static __thread int qos_said = 0;
+        if (!qos_said) {
+            qos_said = 1;
+            (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        }
+    }
+#endif
     if (PL.made < threads - 1) pl_start(threads - 1);
     const int64_t nch = (n + chunk - 1) / chunk;
     PL.fn = fn; PL.ctx = ctx; PL.n = n; PL.chunk = chunk; PL.nchunks = nch;
@@ -400,9 +457,11 @@ static inline __m256 exp256(__m256 x) {
     return _mm256_mul_ps(y, _mm256_castsi256_ps(n));
 }
 
-static inline float fexpf(float x) {
+static inline float v_fexpf(float x) {
     return _mm256_cvtss_f32(exp256(_mm256_set1_ps(x)));
 }
+static float fexpf_cold(float x);
+static inline float fexpf(float x) { return SK_ON(SK_EXP) ? v_fexpf(x) : fexpf_cold(x); }
 
 static inline float siluf(float g) { return g / (1.0f + fexpf(-g)); }
 
@@ -614,9 +673,10 @@ static inline int unpack(int type, const uint8_t *p, ublock *u) {
     }
 }
 
-#else
-#include "portable.h"
 #endif
+RC_TWINS_BEGIN
+#include "portable.h"
+RC_TWINS_END
 
 /* Expand blocks to float. Used for embedding rows, and to check every
  * unpacker against a reference dequantiser. */
@@ -652,7 +712,7 @@ RC_API int rc_dequant(int type, const uint8_t *w, int64_t n_blocks, float *out) 
 
 /* x -> int8 with one scale per 256, plus the sum of every 16 (needed by the
  * formats that store weights as scale*q - min). */
-static void quantize_x(const float *x, int64_t n, int8_t *xq, float *xs, int16_t *bs) {
+static void v_quantize_x(const float *x, int64_t n, int8_t *xq, float *xs, int16_t *bs) {
     const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     int64_t nb = n / 256;
     for (int64_t b = 0; b < nb; b++) {
@@ -696,7 +756,7 @@ static inline int32_t hsum_i32(__m256i v) {
 }
 
 /* sum over the block of sc[g] * (q . xq), all in integers */
-static inline int32_t block_idot(const ublock *u, const int8_t *xq) {
+static inline int32_t v_block_idot(const ublock *u, const int8_t *xq) {
     __m256i acc = _mm256_setzero_si256();
     for (int k = 0; k < 8; k++) {
         __m256i a = _mm256_load_si256((const __m256i *)(u->q + 32 * k));
@@ -709,7 +769,7 @@ static inline int32_t block_idot(const ublock *u, const int8_t *xq) {
     return hsum_i32(acc);
 }
 
-static inline int32_t min_term(const ublock *u, const int16_t *bs) {
+static inline int32_t v_min_term(const ublock *u, const int16_t *bs) {
     __m256i m = _mm256_loadu_si256((const __m256i *)u->mn);
     __m256i b = _mm256_loadu_si256((const __m256i *)bs);
     return hsum_i32(_mm256_madd_epi16(m, b));
@@ -1287,6 +1347,49 @@ static inline void frowk_q6_k(const uint8_t *row, int64_t nb, int K,
 }
 #undef PICK
 
+static inline int v_rowk(int type, const uint8_t *row, int64_t nb, int K,
+                         const int8_t *const *xq, const float *const *xs,
+                         const int16_t *const *bs, float *out) {
+    if (type == T_Q6_K) frowk_q6_k(row, nb, K, xq, xs, bs, out);
+    else if (type == T_Q4_K || type == T_Q5_K) frowk_q45_k(type == T_Q5_K, row, nb, K, xq, xs, bs, out);
+    else return 0;
+    return 1;
+}
+#endif
+
+#ifdef RC_SIMD
+
+#ifdef RC_NEON
+#include "neon.h"
+#endif
+
+static void quantize_x_cold(const float *x, int64_t n, int8_t *xq, float *xs, int16_t *bs);
+static int32_t block_idot_cold(const ublock *u, const int8_t *xq);
+static int32_t min_term_cold(const ublock *u, const int16_t *bs);
+static float row_dot_cold(int type, const uint8_t *row, int64_t nb, int bsz,
+                          const int8_t *xq, const float *xs, const int16_t *bs);
+static void rowk_cold(int type, const uint8_t *row, int64_t nb, int K,
+                      const int8_t *const *xq, const float *const *xs,
+                      const int16_t *const *bs, float *out);
+
+static inline void quantize_x(const float *x, int64_t n, int8_t *xq, float *xs, int16_t *bs) {
+    if (SK_ON(SK_QUANT)) v_quantize_x(x, n, xq, xs, bs);
+    else quantize_x_cold(x, n, xq, xs, bs);
+}
+static inline int32_t block_idot(const ublock *u, const int8_t *xq) {
+    return SK_ON(SK_IDOT) ? v_block_idot(u, xq) : block_idot_cold(u, xq);
+}
+static inline int32_t min_term(const ublock *u, const int16_t *bs) {
+    return SK_ON(SK_IDOT) ? v_min_term(u, bs) : min_term_cold(u, bs);
+}
+/* one row against K inputs; the caller has seen that this format's row
+ * kernel and the K kernel are both in use */
+static inline void rowk(int type, const uint8_t *row, int64_t nb, int K,
+                        const int8_t *const *xq, const float *const *xs,
+                        const int16_t *const *bs, float *out) {
+    if (SK_ON(SK_ROWK)) v_rowk(type, row, nb, K, xq, xs, bs, out);
+    else rowk_cold(type, row, nb, K, xq, xs, bs, out);
+}
 #endif
 
 /* one row of W against one quantised vector */
@@ -1322,10 +1425,10 @@ static inline __m256 upre_acc(const upre *p, const int8_t *xq, const int16_t *bs
 }
 #endif
 
-static inline float row_dot(int type, const uint8_t *row, int64_t nb, int bsz,
-                            const int8_t *xq, const float *xs, const int16_t *bs) {
-    float acc = 0.0f;
 #ifdef RC_AVX2
+static inline float v_row_dot(int type, const uint8_t *row, int64_t nb, int bsz,
+                              const int8_t *xq, const float *xs, const int16_t *bs) {
+    float acc = 0.0f;
     /* a block's integer lanes times its scale, summed in float lanes: one
      * reduction per row instead of one per block */
 #define FUSED(fn, k) do { \
@@ -1360,15 +1463,25 @@ static inline float row_dot(int type, const uint8_t *row, int64_t nb, int bsz,
         default: break;
     }
 #undef FUSED
-#endif
     ublock u;
     for (int64_t b = 0; b < nb; b++) {
         int has_min = unpack(type, row + b * bsz, &u);
-        float v = u.mult * (float)block_idot(&u, xq + b * 256);
-        if (has_min) v += u.mmult * (float)min_term(&u, bs + b * 16);
+        float v = u.mult * (float)v_block_idot(&u, xq + b * 256);
+        if (has_min) v += u.mmult * (float)v_min_term(&u, bs + b * 16);
         acc += v * xs[b];
     }
     return acc;
+}
+#endif
+
+static inline float row_dot(int type, const uint8_t *row, int64_t nb, int bsz,
+                            const int8_t *xq, const float *xs, const int16_t *bs) {
+#ifdef RC_SIMD
+    if (ROW_ON(type)) return v_row_dot(type, row, nb, bsz, xq, xs, bs);
+    return row_dot_cold(type, row, nb, bsz, xq, xs, bs);
+#else
+    return row_plain(type, row, nb, bsz, xq, xs, bs);
+#endif
 }
 
 /* --------------------------------------------- formats in blocks of 32 */
@@ -1424,6 +1537,38 @@ static inline void unpack32(int type, const uint8_t *p, int8_t *q) {
     }
 }
 
+RC_TWINS_BEGIN
+PC_FLT float PC(row_dot32)(int type, const uint8_t *row, int64_t nb, int bsz,
+                           const int8_t *xq, const float *xs) {
+    float acc = 0.0f;
+    int8_t q[32];
+    for (int64_t b = 0; b < nb; b++) {
+        const uint8_t *p = row + b * bsz;
+        unpack32(type, p, q);
+        int32_t s = 0;
+        for (int j = 0; j < 32; j++) s += (int32_t)q[j] * (int32_t)xq[32 * b + j];
+        acc += (float)s * scale32(type, p) * xs[b];
+    }
+    return acc;
+}
+
+/* x -> int8 with one scale per 32 */
+PC_FLT void PC(quantize_x32)(const float *x, int64_t n, int8_t *xq, float *xs) {
+    for (int64_t b = 0; b < n / 32; b++) {
+        const float *xb = x + b * 32;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; j++) { float a = fabsf(xb[j]); if (a > amax) amax = a; }
+        if (!(amax > 0.0f) || !isfinite(amax)) {
+            memset(xq + b * 32, 0, 32); xs[b] = 0.0f;
+            continue;
+        }
+        const float inv = 127.0f / amax;
+        for (int j = 0; j < 32; j++) xq[b * 32 + j] = (int8_t)lrintf(xb[j] * inv);
+        xs[b] = amax / 127.0f;
+    }
+}
+RC_TWINS_END
+
 #ifdef RC_AVX2
 static inline __m256i w32(int type, const uint8_t *p) {
     if (type == T_Q8_0) return _mm256_loadu_si256((const __m256i *)(p + 2));
@@ -1455,8 +1600,8 @@ static inline __m256i w32(int type, const uint8_t *p) {
                            _mm256_set1_epi8(16));
 }
 
-static inline float row_dot32(int type, const uint8_t *row, int64_t nb, int bsz,
-                              const int8_t *xq, const float *xs) {
+static inline float v_row_dot32(int type, const uint8_t *row, int64_t nb, int bsz,
+                                const int8_t *xq, const float *xs) {
     const __m256i ones = _mm256_set1_epi16(1);
     __m256 acc = _mm256_setzero_ps();
     for (int64_t b = 0; b < nb; b++) {
@@ -1471,27 +1616,11 @@ static inline float row_dot32(int type, const uint8_t *row, int64_t nb, int bsz,
     _mm256_storeu_ps(t, acc);
     return t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6] + t[7];
 }
-#else
-static inline float row_dot32(int type, const uint8_t *row, int64_t nb, int bsz,
-                              const int8_t *xq, const float *xs) {
-    float acc = 0.0f;
-    int8_t q[32];
-    for (int64_t b = 0; b < nb; b++) {
-        const uint8_t *p = row + b * bsz;
-        unpack32(type, p, q);
-        int32_t s = 0;
-        for (int j = 0; j < 32; j++) s += (int32_t)q[j] * (int32_t)xq[32 * b + j];
-        acc += (float)s * scale32(type, p) * xs[b];
-    }
-    return acc;
-}
-#endif
 
 /* x -> int8 with one scale per 32 */
-static void quantize_x32(const float *x, int64_t n, int8_t *xq, float *xs) {
+static void v_quantize_x32(const float *x, int64_t n, int8_t *xq, float *xs) {
     for (int64_t b = 0; b < n / 32; b++) {
         const float *xb = x + b * 32;
-#ifdef RC_AVX2
         const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
         __m256 v0 = _mm256_loadu_ps(xb), v1 = _mm256_loadu_ps(xb + 8);
         __m256 v2 = _mm256_loadu_ps(xb + 16), v3 = _mm256_loadu_ps(xb + 24);
@@ -1513,19 +1642,33 @@ static void quantize_x32(const float *x, int64_t n, int8_t *xq, float *xs) {
         __m256i p8 = _mm256_packs_epi16(_mm256_packs_epi32(i0, i1), _mm256_packs_epi32(i2, i3));
         p8 = _mm256_permutevar8x32_epi32(p8, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
         _mm256_storeu_si256((__m256i *)(xq + b * 32), p8);
-#else
-        float amax = 0.0f;
-        for (int j = 0; j < 32; j++) { float a = fabsf(xb[j]); if (a > amax) amax = a; }
-        if (!(amax > 0.0f) || !isfinite(amax)) {
-            memset(xq + b * 32, 0, 32); xs[b] = 0.0f;
-            continue;
-        }
-        const float inv = 127.0f / amax;
-        for (int j = 0; j < 32; j++) xq[b * 32 + j] = (int8_t)lrintf(xb[j] * inv);
-#endif
         xs[b] = amax / 127.0f;
     }
 }
+
+static float row_dot32_cold(int type, const uint8_t *row, int64_t nb, int bsz,
+                            const int8_t *xq, const float *xs);
+static void quantize_x32_cold(const float *x, int64_t n, int8_t *xq, float *xs);
+static inline float row_dot32(int type, const uint8_t *row, int64_t nb, int bsz,
+                              const int8_t *xq, const float *xs) {
+    if (ROW_ON(type)) return v_row_dot32(type, row, nb, bsz, xq, xs);
+    return row_dot32_cold(type, row, nb, bsz, xq, xs);
+}
+static inline void quantize_x32(const float *x, int64_t n, int8_t *xq, float *xs) {
+    if (SK_ON(SK_QUANT32)) v_quantize_x32(x, n, xq, xs);
+    else quantize_x32_cold(x, n, xq, xs);
+}
+#elif defined(RC_NEON)
+/* the formats in blocks of 32 have no NEON kernel: plain C, which the
+ * compiler vectorises */
+static inline float row_dot32(int type, const uint8_t *row, int64_t nb, int bsz,
+                              const int8_t *xq, const float *xs) {
+    return pc_row_dot32(type, row, nb, bsz, xq, xs);
+}
+static inline void quantize_x32(const float *x, int64_t n, int8_t *xq, float *xs) {
+    pc_quantize_x32(x, n, xq, xs);
+}
+#endif
 
 /* A vector quantised the way a given matrix format needs it. */
 typedef struct { int8_t *q; float *s; int16_t *b; const float *x; } qvec;
@@ -2409,7 +2552,7 @@ static float *score_alloc(int64_t n) { return (float *)_mm_malloc(sizeof(float) 
 static void score_free(float *p) { _mm_free(p); }
 
 /* sc[t] = exp(sc[t] - mx); returns the sum. sc is aligned and padded. */
-static float exp_sub_sum(float *sc, int64_t T, float mx) {
+static float v_exp_sub_sum(float *sc, int64_t T, float mx) {
     for (int64_t t = T; t < ((T + 7) & ~(int64_t)7); t++) sc[t] = -1e30f;
     __m256 vsum = _mm256_setzero_ps();
     const __m256 vmx = _mm256_set1_ps(mx);
@@ -2425,8 +2568,8 @@ static float exp_sub_sum(float *sc, int64_t T, float mx) {
 
 /* o[d] = sum_t w[t] * v[t][d]. 32 dimensions at a time, so the four running
  * sums stay in registers; the values are read hd/32 times but from cache. */
-static void mix_values(const float *w, int64_t T, const int16_t *vb0, size_t step,
-                       int hd, float *o) {
+static void v_mix_values(const float *w, int64_t T, const int16_t *vb0, size_t step,
+                         int hd, float *o) {
     for (int j0 = 0; j0 < hd; j0 += 32) {
         __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
         const int16_t *vb = vb0 + j0;
@@ -2450,7 +2593,7 @@ static void mix_values(const float *w, int64_t T, const int16_t *vb0, size_t ste
 }
 
 /* dot of two int16 vectors; the sum is kept in float because it outgrows 32 bits */
-static inline float idot16(const int16_t *a, const int16_t *b, int n) {
+static inline float v_idot16(const int16_t *a, const int16_t *b, int n) {
     __m256 acc = _mm256_setzero_ps();
     for (int j = 0; j < n; j += 16)
         acc = _mm256_add_ps(acc, _mm256_cvtepi32_ps(_mm256_madd_epi16(
@@ -2459,6 +2602,25 @@ static inline float idot16(const int16_t *a, const int16_t *b, int n) {
     float t[8];
     _mm256_storeu_ps(t, acc);
     return t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6] + t[7];
+}
+#endif
+
+#ifdef RC_SIMD
+static float exp_sub_sum_cold(float *sc, int64_t T, float mx);
+static void mix_values_cold(const float *w, int64_t T, const int16_t *vb0, size_t step,
+                            int hd, float *o);
+static float idot16_cold(const int16_t *a, const int16_t *b, int n);
+/* sc[t] = exp(sc[t] - mx); returns the sum. sc is from score_alloc. */
+static inline float exp_sub_sum(float *sc, int64_t T, float mx) {
+    return SK_ON(SK_EXPSUM) ? v_exp_sub_sum(sc, T, mx) : exp_sub_sum_cold(sc, T, mx);
+}
+static inline void mix_values(const float *w, int64_t T, const int16_t *vb0, size_t step,
+                              int hd, float *o) {
+    if (SK_ON(SK_MIX)) v_mix_values(w, T, vb0, step, hd, o);
+    else mix_values_cold(w, T, vb0, step, hd, o);
+}
+static inline float idot16(const int16_t *a, const int16_t *b, int n) {
+    return SK_ON(SK_IDOT16) ? v_idot16(a, b, n) : idot16_cold(a, b, n);
 }
 #endif
 
@@ -2764,7 +2926,7 @@ typedef struct {
 } rc_model;
 
 #ifdef RC_AVX2
-static void rms_norm(const float *x, const float *w, int n, float eps, float *y) {
+static void v_rms_norm(const float *x, const float *w, int n, float eps, float *y) {
     __m256 acc = _mm256_setzero_ps();
     int j = 0;
     for (; j + 8 <= n; j += 8) {
@@ -2777,6 +2939,13 @@ static void rms_norm(const float *x, const float *w, int n, float eps, float *y)
     for (; j < n; j++) ss += x[j] * x[j];
     const float sc = 1.0f / sqrtf(ss / (float)n + eps);
     for (j = 0; j < n; j++) y[j] = x[j] * sc * w[j];
+}
+#endif
+#ifdef RC_SIMD
+static void rms_norm_cold(const float *x, const float *w, int n, float eps, float *y);
+static inline void rms_norm(const float *x, const float *w, int n, float eps, float *y) {
+    if (SK_ON(SK_RMS)) v_rms_norm(x, w, n, eps, y);
+    else rms_norm_cold(x, w, n, eps, y);
 }
 #endif
 
@@ -2806,7 +2975,7 @@ static void gemv_pre(int type, const uint8_t *w, int64_t rows, int64_t nb,
 }
 
 #ifdef RC_AVX2
-static float dotf(const float *a, const float *b, int n) {
+static float v_dotf(const float *a, const float *b, int n) {
     __m256 acc = _mm256_setzero_ps();
     int j = 0;
     for (; j + 8 <= n; j += 8)
@@ -2816,6 +2985,12 @@ static float dotf(const float *a, const float *b, int n) {
     float s = t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6] + t[7];
     for (; j < n; j++) s += a[j] * b[j];
     return s;
+}
+#endif
+#ifdef RC_SIMD
+static float dotf_cold(const float *a, const float *b, int n);
+static float dotf(const float *a, const float *b, int n) {
+    return SK_ON(SK_DOTF) ? v_dotf(a, b, n) : dotf_cold(a, b, n);
 }
 #endif
 
@@ -3917,7 +4092,7 @@ static int hc_mix(const rc_model *m, const float *R, const float *gamma,
 #ifdef RC_AVX2
         const __m256 one = _mm256_set1_ps(1.0f), vinv = _mm256_set1_ps(inv);
         const __m256 neg = _mm256_set1_ps(-0.0f);
-        for (; j + 8 <= E; j += 8) {
+        for (; SK_ON(SK_EXP) && j + 8 <= E; j += 8) {
             const __m256 e = exp256(_mm256_xor_ps(_mm256_loadu_ps(gs + j), neg));
             const __m256 v = _mm256_div_ps(_mm256_mul_ps(_mm256_loadu_ps(xs + j), vinv),
                                            _mm256_add_ps(one, e));
@@ -4298,7 +4473,7 @@ static void nd_conv(void *p, int64_t lo, int64_t hi) {
     int64_t c = lo;
 #ifdef RC_AVX2
     const __m256 one = _mm256_set1_ps(1.0f), neg = _mm256_set1_ps(-0.0f);
-    for (; c + 8 <= hi; c += 8) {
+    for (; SK_ON(SK_EXP) && c + 8 <= hi; c += 8) {
         const __m256 v = _mm256_loadu_ps(cv + c);
         _mm256_storeu_ps(cv + c, _mm256_div_ps(v, _mm256_add_ps(one, exp256(_mm256_xor_ps(v, neg)))));
     }
@@ -4330,7 +4505,7 @@ static void nemo_delta_mid(const rc_model *m, const rc_layer *ly, float *wk,
     NPROF(4, 1);
     nd_ctx nc = { m, ly, cv, z, ba, al, o, Ssrc, Sdst };
 #ifdef RC_AVX2
-    if ((g_nemo_opt & 2) && ds % 8 == 0) rc_pfor(h, 3, nd_heads_fast, &nc);
+    if ((g_nemo_opt & 2) && ds % 8 == 0 && SK_ON(SK_DOTF)) rc_pfor(h, 3, nd_heads_fast, &nc);
     else
 #endif
     rc_pfor(h, 1, nd_heads, &nc);
@@ -4586,9 +4761,10 @@ static void gk_run(void *p, int64_t lo, int64_t hi) {
         const int64_t b = hi < c->first[i + 1] ? hi : c->first[i + 1];
         const int type = c->type[i];
         const float *bias = c->b[i];
-#ifdef RC_AVX2
+#ifdef RC_SIMD
         if (K > 1 && K <= FROWK_MAX && g_fused_k && g_kshare &&
-            (type == T_Q4_K || type == T_Q5_K || type == T_Q6_K)) {
+            (type == T_Q4_K || type == T_Q5_K || type == T_Q6_K) &&
+            g_sk[SK_ROWK] && ROW_ON(type)) {
             /* the row's weights taken out of its bits once for all K inputs */
             const int8_t *xq[FROWK_MAX]; const float *xs[FROWK_MAX]; const int16_t *bs[FROWK_MAX];
             float o[FROWK_MAX];
@@ -4599,8 +4775,7 @@ static void gk_run(void *p, int64_t lo, int64_t hi) {
             for (int64_t r = a; r < b; r++) {
                 const int64_t rr = r - c->first[i];
                 const uint8_t *row = c->w[i] + rr * c->rb[i];
-                if (type == T_Q6_K) frowk_q6_k(row, nb, K, xq, xs, bs, o);
-                else frowk_q45_k(type == T_Q5_K, row, nb, K, xq, xs, bs, o);
+                rowk(type, row, nb, K, xq, xs, bs, o);
                 for (int j = 0; j < K; j++) c->y[i][j][rr] = o[j] + (bias ? bias[rr] : 0.0f);
             }
             continue;
@@ -6130,3 +6305,5 @@ RC_API int rc_prompt_any(const rc_model *m, float *H, int64_t pos, int T, int32_
     _mm_free(X); _mm_free(O); _mm_free(O2); free(bex); free(bwt); qvec_free(&qv);
     return rc;
 }
+
+#include "selfcheck.h"

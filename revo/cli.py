@@ -1286,6 +1286,8 @@ def cmd_setup(cfg: Config, args) -> int:
         ui.info("a C compiler is needed once; `revo doctor` shows what is missing")
         return 1
     ui.ok(f"revo's engine is ready: {corelib.describe()}")
+    simd = corelib.simd_line()
+    (ui.warn if "FAILED" in simd else ui.info)(simd)
     return 0
 
 
@@ -1980,6 +1982,9 @@ def cmd_doctor(cfg: Config, args) -> int:
     from .native import corelib as _corelib
     if _corelib.load() is not None:
         ui.ok(f"compiled and loaded: {_corelib.describe()}")
+        # each hand-written kernel is compared with plain C when the core loads
+        _simd = _corelib.simd_line()
+        (ui.warn if "FAILED" in _simd else ui.ok)(_simd)
         try:
             from .native import gpu as _gpu
             found = _gpu.adapters()

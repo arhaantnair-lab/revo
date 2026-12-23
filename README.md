@@ -63,8 +63,9 @@ choosing experts and looking ahead 5, shared expert 2. A token reads about
 | Qwen3-0.6B, generating | 47 tok/s |
 
 **Not measured.** Nothing has been run on Linux or macOS: those builds are
-compiled with a cross-compiler and the portable kernels pass the test suite
-on Windows, and that is all. No GPU speed (the GPU path has only run small
+compiled with a cross-compiler, the portable kernels pass the test suite
+on Windows and the NEON kernels for Apple silicon pass their checks inside
+an emulator, and that is all. No GPU speed (the GPU path has only run small
 test models on this laptop's built-in graphics), no other processor, and no model with
 all of its file in RAM on the current build. On a machine with enough RAM
 for the whole 12.1 GB file the drive reads and look-ahead go away, which on
@@ -424,8 +425,8 @@ revo -m 30b                  # revo's engine (the only one)
 
 It is in two parts, both written for revo:
 
-- `revo/native/core/revocore.c` -- about a thousand lines of C with AVX2
-  kernels. It multiplies by weight matrices **in the form the file stores
+- `revo/native/core/revocore.c` -- C with AVX2 kernels, and NEON ones for
+  ARM in `neon.h` beside it. It multiplies by weight matrices **in the form the file stores
   them** (2- to 6-bit blocks), so the file is memory-mapped and never
   expanded. It is compiled on your machine the first time it is needed
   (needs `gcc` or `clang`; `revo doctor` reports which was found).
@@ -478,18 +479,52 @@ Two things lower the 30B's speed in practice, and revo reports both:
 
 ### Mac, Linux and other CPUs
 
-The core has two sets of kernels and builds the right one for the machine:
+The core has three sets of kernels and builds the right one for the machine:
 
 - **Intel/AMD with AVX2** -- the hand-written kernels all the numbers on this
   page come from.
-- **Everything else** (Apple Silicon, ARM Linux, older x86) -- the same maths
-  in plain C, which the compiler vectorises for that CPU. It passes the same
-  tests as the AVX2 build (run here with `REVO_CORE_PORTABLE=1`), but **it has
-  not been run on a Mac or an ARM machine**, and it will be slower than
-  hand-written NEON would be. Generating a token uses every core either
-  way, on the engine's own thread pool; on macOS `brew install libomp`
-  also gives threads to reading a long prompt, which without it is one
-  core's work.
+- **Apple Silicon and ARM Linux (64-bit ARM)** -- hand-written NEON kernels
+  for what a token spends its time in: a matrix row against a vector for
+  Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS
+  straight from the file's bits; the same row against several vectors at
+  once (drafting) for the three K formats; rounding a vector to bytes; the
+  whole-number product of an unpacked block (which carries Q2_K, Q3_K,
+  IQ1_S, IQ1_M and reading a prompt); float dot products and norms; and
+  attention's scores, exponentials and mixing. They use the dot-product
+  instruction where the processor has it, which is every Apple chip. Left
+  in plain C: the formats in blocks of 32 (Q8_0, Q4_0, Q5_0, IQ4_NL, MXFP4
+  -- gpt-oss), e^x one at a time, and everything that is not a kernel.
+  **These kernels have never been run on a Mac or on any real ARM
+  processor.** They were written on the Windows laptop, compile without a
+  warning for macOS and Linux with a cross-compiler, and have been run
+  only inside an emulator (`tests/test_neon_emulated.py`), which shows they
+  compute what the plain C computes and nothing about a real chip or about
+  speed. No speed has been measured.
+- **Everything else** (older x86, or any machine with
+  `REVO_CORE_PORTABLE=1`) -- the same maths in plain C, which the compiler
+  vectorises for that CPU. It passes the same tests as the AVX2 build.
+
+**No kernel is used on trust.** Every hand-written kernel, AVX2 or NEON,
+has a plain-C twin, and each time the core loads it gives both the same
+made-up inputs -- several sizes, lengths that do not fill a register,
+all-zero blocks, every value at its largest -- and compares the answers.
+Whole numbers must be equal; a float sum added in another order may differ
+in its last bits and no more. A kernel that disagrees is switched off and
+its twin does that work from then on, so a mistake in a kernel costs speed
+and cannot change a token. The NEON row kernels are built to give their
+twin's answer to the bit. `revo doctor` prints the outcome in one line --
+`NEON with dot products kernels: 21 of 21 passed the self-check; 7 more
+are plain C by design` is what a Mac should say -- and names any kernel
+that failed. `REVO_NEON=0` turns the NEON kernels off (`REVO_SIMD=0` does
+the same for either kind), which is also the way to see what they are
+worth: run the same prompt with and without. The check itself is tested
+here on the AVX2 kernels: each one made wrong on purpose is caught and
+replaced, and what the core computes afterwards is what the portable build
+computes.
+
+Generating a token uses every core whichever kernels are built, on the
+engine's own thread pool; on macOS `brew install libomp` also gives
+threads to reading a long prompt, which without it is one core's work.
 
 Settings follow the machine: threads are the physical cores (performance
 cores on Apple Silicon), and the conversation cache may use an eighth of the
@@ -1069,7 +1104,9 @@ What each system gets:
 here with a cross-compiler for x86-64 and ARM64 Linux (glibc and musl) and
 both kinds of Mac, with no errors, and the portable kernels pass the test
 suite on this machine; nothing has been executed on either system, and no
-speed has been measured there.
+speed has been measured there. The NEON kernels a Mac now builds have run
+only in an emulator, and a check at load stands guard over them (see "Mac,
+Linux and other CPUs").
 
 ### Qwen4
 

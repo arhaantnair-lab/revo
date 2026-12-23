@@ -2365,11 +2365,24 @@ def test_core_build_picks_kernels_for_the_machine(monkeypatch):
     from revo.native import corelib as cl
     monkeypatch.setattr(cl, "machine", lambda: "arm64")
     monkeypatch.delenv("REVO_CORE_PORTABLE", raising=False)
-    assert cl.variant() == "portable"
+    monkeypatch.delenv("REVO_CORE_CFLAGS", raising=False)
+    assert cl.variant() == "neon"            # 64-bit ARM: the NEON kernels
     cmds = cl._compile_commands("cc", Path("out.so"))
     assert all("-march=haswell" not in c for c in cmds)
-    assert all("-DRC_PORTABLE" in c for c in cmds)
+    # first for this very processor, then for any 64-bit ARM, each with and
+    # without OpenMP; plain C only when none of those compiles
+    assert "-mcpu=native" in cmds[0] and "-fopenmp" in cmds[0]
+    assert all("-DRC_PORTABLE" not in c for c in cmds[:-1])
+    assert any("-fopenmp" not in c and not any(f.startswith("-mcpu") for f in c)
+               for c in cmds[:-1])
+    assert "-DRC_PORTABLE" in cmds[-1]
     assert "-fopenmp" not in cmds[-1]        # last resort builds without OpenMP
+    monkeypatch.setenv("REVO_CORE_PORTABLE", "1")
+    assert cl.variant() == "portable"
+    cmds = cl._compile_commands("cc", Path("out.so"))
+    assert all("-DRC_PORTABLE" in c for c in cmds)
+    assert "-fopenmp" not in cmds[-1]
+    monkeypatch.delenv("REVO_CORE_PORTABLE", raising=False)
     monkeypatch.setattr(cl, "machine", lambda: "x86_64")
     monkeypatch.setattr(cl, "_cpu_has_avx2", lambda: True)
     assert cl.variant() == "avx2"

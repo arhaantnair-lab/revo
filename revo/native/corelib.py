@@ -143,16 +143,20 @@ def _cpu_has_avx2() -> bool:
 
 
 def variant() -> str:
-    """'avx2' for Intel/AMD with AVX2, 'portable' for everything else
-    (Apple Silicon, ARM Linux, older x86)."""
+    """'avx2' for Intel/AMD with AVX2, 'neon' for 64-bit ARM (Apple Silicon,
+    ARM Linux), 'portable' for everything else (older x86) and when
+    REVO_CORE_PORTABLE is set."""
     if os.environ.get("REVO_CORE_PORTABLE"):
         return "portable"
+    if machine() == "arm64" and sys.byteorder == "little":
+        return "neon"
     return "avx2" if _cpu_has_avx2() else "portable"
 
 
 def _source_hash() -> str:
     h = hashlib.sha1()
-    for name in ("revocore.c", "tables.h", "portable.h", "iq1.h"):
+    for name in ("revocore.c", "tables.h", "portable.h", "iq1.h", "neon.h",
+                 "selfcheck.h"):
         h.update((SRC_DIR / name).read_bytes())
     h.update(os.environ.get("REVO_CORE_CFLAGS", "").encode())
     return h.hexdigest()[:12]
@@ -176,24 +180,42 @@ def _compile_commands(cc: str, out: Path) -> list[list[str]]:
     it builds anywhere there is a C compiler."""
     src = str(SRC_DIR / "revocore.c")
     base = [cc, "-O3", "-shared", "-fPIC", "-o", str(out), src, "-lm"]
-    if variant() == "avx2":
-        tune = ["-march=haswell"]                       # AVX2 + FMA + F16C
+    extra = os.environ.get("REVO_CORE_CFLAGS", "").split()   # extra flags, for experiments
+    v = variant()
+    if v == "avx2":
+        tunes = [["-march=haswell"]]                    # AVX2 + FMA + F16C
+    elif v == "neon":
+        # NEON is part of every 64-bit ARM processor, so the kernels build
+        # with no flag at all. Naming the processor adds what it has beyond
+        # that -- the dot-product instruction, on every Apple chip -- and a
+        # compiler that does not know "native" is asked for the first Apple
+        # chip instead, then for nothing.
+        tunes = [["-mcpu=native"]]
+        if sys.platform == "darwin":
+            tunes.append(["-mcpu=apple-m1"])
+        tunes.append([])
     elif machine() == "arm64":
-        tune = ["-DRC_PORTABLE", "-mcpu=native"]
+        tunes = [["-DRC_PORTABLE", "-mcpu=native"], ["-DRC_PORTABLE"]]
     else:
-        tune = ["-DRC_PORTABLE"]
-    tune += os.environ.get("REVO_CORE_CFLAGS", "").split()   # extra flags, for experiments
-    cmds = [base[:2] + tune + ["-fopenmp"] + base[2:]]
-    if sys.platform == "darwin":
-        # Apple's clang has OpenMP only through Homebrew's libomp
-        for root in ("/opt/homebrew/opt/libomp", "/usr/local/opt/libomp"):
-            if Path(root).exists():
-                cmds.append(base[:2] + tune + ["-Xclang", "-fopenmp",
-                                               f"-I{root}/include"] + base[2:]
-                            + [f"-L{root}/lib", "-lomp"])
-    if machine() == "arm64":
-        cmds.append(base[:2] + ["-DRC_PORTABLE", "-fopenmp"] + base[2:])
-    cmds.append(base[:2] + tune + base[2:])
+        tunes = [["-DRC_PORTABLE"]]
+    cmds = []
+    for tune in tunes:
+        tune = tune + extra
+        cmds.append(base[:2] + tune + ["-fopenmp"] + base[2:])
+        if sys.platform == "darwin":
+            # Apple's clang has OpenMP only through Homebrew's libomp
+            for root in ("/opt/homebrew/opt/libomp", "/usr/local/opt/libomp"):
+                if Path(root).exists():
+                    cmds.append(base[:2] + tune + ["-Xclang", "-fopenmp",
+                                                   f"-I{root}/include"] + base[2:]
+                                + [f"-L{root}/lib", "-lomp"])
+        # without OpenMP the core still uses every core to generate (its own
+        # thread pool); better that with this processor's kernels than
+        # OpenMP without them
+        cmds.append(base[:2] + tune + base[2:])
+    if v == "neon":
+        # last resort: plain C. rc_kernels() says which was built.
+        cmds.append(base[:2] + ["-DRC_PORTABLE"] + extra + base[2:])
     return cmds
 
 
@@ -365,11 +387,65 @@ def load() -> Optional[ctypes.CDLL]:
     lib.rc_prompt_any_ok.argtypes = [ctypes.POINTER(RcModel)]
     lib.rc_prompt_any_ok.restype = i32
     lib.rc_exp.restype = None
+    lib.rc_simd_report.argtypes = [ctypes.c_char_p, i32]; lib.rc_simd_report.restype = i32
+    lib.rc_simd_enable.argtypes = [i32]; lib.rc_simd_enable.restype = None
+    lib.rc_simd_selfcheck.argtypes = []; lib.rc_simd_selfcheck.restype = i32
+    lib.rc_simd_stress.argtypes = [i32]; lib.rc_simd_stress.restype = i32
+    lib.rc_simd_break.argtypes = [ctypes.c_char_p, i32]; lib.rc_simd_break.restype = i32
+    lib.rc_simd_worst.argtypes = []; lib.rc_simd_worst.restype = ctypes.c_double
+    # Said here as well as read by the core itself: on Windows a variable set
+    # after the process started is not seen by the C library the core uses.
+    if os.environ.get("REVO_SIMD", "") == "0" or (
+            machine() == "arm64" and os.environ.get("REVO_NEON", "") == "0"):
+        lib.rc_simd_enable(0)
     if not lib.rc_init():
         _err = "the compiled core does not match this CPU"
         return None
     _lib = lib
     return lib
+
+
+def simd_report() -> dict:
+    """How the hand-written kernels stand after the check the core runs on
+    itself when it loads: {"isa": "avx2" | "neon" | "neon+dotprod" | "none",
+    "kernels": {name: "on" | "fail" | "off" | "plain"}, "exact": bool | None}.
+    on: in use. fail: disagreed with its plain-C twin, which is used instead.
+    off: turned off (REVO_SIMD=0, REVO_NEON=0). plain: not written for this
+    processor."""
+    lib = load()
+    if lib is None:
+        return {"isa": "none", "kernels": {}, "exact": None}
+    buf = ctypes.create_string_buffer(4096)
+    lib.rc_simd_report(buf, len(buf))
+    parts = buf.value.decode().split()
+    kernels = dict(p.split("=", 1) for p in parts[1:])
+    exact = kernels.pop("rows_to_the_bit", None)
+    return {"isa": parts[0] if parts else "none", "kernels": kernels,
+            "exact": None if exact is None else exact == "1"}
+
+
+def simd_line() -> str:
+    """The check's outcome in a few words, for `revo doctor`."""
+    r = simd_report()
+    ks = r["kernels"]
+    if r["isa"] == "none" or not ks:
+        return "no hand-written kernels in this build (plain C)"
+    on = [k for k, st in ks.items() if st == "on"]
+    failed = [k for k, st in ks.items() if st == "fail"]
+    off = [k for k, st in ks.items() if st == "off"]
+    plain = [k for k, st in ks.items() if st == "plain"]
+    name = {"avx2": "AVX2", "neon": "NEON", "neon+dotprod": "NEON with dot products"}.get(
+        r["isa"], r["isa"])
+    if off and not on:
+        return f"{name} kernels turned off: every one of {len(off)} runs as plain C"
+    line = f"{name} kernels: {len(on)} of {len(on) + len(failed)} passed the self-check"
+    if failed:
+        line += f"; FAILED and running as plain C instead: {', '.join(failed)}"
+    if plain:
+        line += f"; {len(plain)} more are plain C by design"
+    if r["exact"] is False and not failed:
+        line += "; row results differ from plain C in the last bits"
+    return line
 
 
 def error() -> str:
@@ -381,5 +457,5 @@ def describe() -> str:
     lib = load()
     if lib is None:
         return ""
-    kind = "AVX2 kernels" if lib.rc_kernels() else "portable kernels"
+    kind = {1: "AVX2 kernels", 2: "NEON kernels"}.get(lib.rc_kernels(), "portable kernels")
     return f"{kind}, {lib.rc_get_threads()} threads, {machine()} {sys.platform}"
