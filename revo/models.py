@@ -1596,7 +1596,8 @@ _resolve_curated = resolve
 
 
 def resolve(name: str) -> ModelSpec:  # noqa: F811
-    key = (name or "").strip()
+    # a name copied out of a sentence brings its full stop or comma along
+    key = (name or "").strip().rstrip(".,;:!?'\"`)")
     low = key.lower()
     if low.startswith("hf:"):
         low = low[3:]
