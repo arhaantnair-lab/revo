@@ -438,7 +438,8 @@ class CoreEngine(Engine):
         m = self.model
         if m is None or not draft.enabled(self.cfg) or not hasattr(m, "make_drafter"):
             return
-        small, why = draft.find_draft_model(self.cfg)
+        small, why = draft.find_draft_model(
+            self.cfg, spec=getattr(getattr(self, "plan", None), "model", None))
         try:
             self.drafter = m.make_drafter(draft_model=small, lookup=draft.lookup_enabled(),
                                           threads=draft.draft_threads(self.cfg))

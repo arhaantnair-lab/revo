@@ -783,9 +783,13 @@ line printed at start-up says which are in use:
   model repeats text it can see: code it is editing, a file it was shown.
   It stops guessing from a match length whose guesses keep being wrong.
   `REVO_DRAFT_LOOKUP=0` turns it off.
-- **A small model** with the same tokenizer: `draft_model` in the config
-  or `REVO_DRAFT_MODEL` (a file, or a name of a model already on the
-  drive; nothing is downloaded for it). The engine refuses one whose
+- **A small model** with the same tokenizer. By default it is the 4B of
+  the model's own family (`qwen3.5-4b` for the Qwen3.5 35B), for models
+  of 16B and up: `revo pull` of the big model fetches it too (`--no-draft`
+  skips it), and it is used when it is on the drive and fits in the RAM
+  that is free once the model is loaded; otherwise one line says why not.
+  `draft_model` in the config or `REVO_DRAFT_MODEL` names another (a
+  file, or a model already on the drive) or `none`. The engine refuses one whose
   vocabulary differs and says why. It runs on the processor between the
   model's passes, never at the same time (the two share one set of
   threads; `draft_threads` or `REVO_DRAFT_THREADS` gives its passes

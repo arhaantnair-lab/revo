@@ -105,15 +105,46 @@ def draft_threads(cfg=None) -> int:
         return 0
 
 
-def find_draft_model(cfg=None) -> tuple[Optional[Path], str]:
-    """The small model that drafts, when one is asked for: REVO_DRAFT_MODEL,
-    else draft_model in the config. A path to a file, or a model's name,
-    which must be downloaded already (nothing is fetched here). Returns
-    (path, why not)."""
+def _free_gb() -> float:
+    try:
+        import psutil
+        return psutil.virtual_memory().available / (1 << 30)
+    except Exception:
+        return 1e9
+
+
+def find_draft_model(cfg=None, spec=None) -> tuple[Optional[Path], str]:
+    """The small model that drafts. REVO_DRAFT_MODEL, else draft_model in
+    the config: a path to a file, or a model's name, which must be
+    downloaded already (nothing is fetched here); "none" for no small model.
+    With neither set and `spec` (the model being run) given, the default:
+    the 4B of the same family (models.default_drafter), used when it is on
+    the drive and fits in the RAM that is free. Returns (path, why not)."""
     want = os.environ.get("REVO_DRAFT_MODEL", "").strip() or \
         str(getattr(cfg, "draft_model", "") or "").strip()
-    if not want:
+    if want.lower() in ("none", "off", "0", "no"):
         return None, ""
+    if not want or want.lower() == "auto":
+        if spec is None:
+            return None, ""
+        try:
+            from .. import hub, models
+            small = models.default_drafter(spec)
+            got = hub.find_local_spec(small) if small is not None else None
+        except Exception:
+            return None, ""
+        if small is None:
+            return None, ""
+        if got is None:
+            return None, (f"`revo pull {small.alias}` adds a small model that "
+                          f"drafts for this one")
+        need = got.stat().st_size / (1 << 30) + 0.5
+        free = _free_gb()
+        if need > free:
+            return None, (f"{small.alias} is not drafting: it needs {need:.1f} GB "
+                          f"of RAM and {free:.1f} GB is free "
+                          f"(REVO_DRAFT_MODEL={small.alias} uses it anyway)")
+        return got, ""
     p = Path(want).expanduser()
     if p.is_file():
         return p, ""
@@ -919,6 +950,7 @@ class Speculator:
         self.unit = None                      # seconds a plain pass takes at the moment
         self.rel: dict[int, float] = {}       # a pass with n guesses, in plain passes
         self.tries: dict[int, int] = {}
+        self.rels: dict[int, list] = {}
         self.p = 0.5                          # how often a guess that was looked at was right
         self.seen = 0
         self.since_probe = 0
@@ -970,8 +1002,13 @@ class Speculator:
         if n == min(self.cur, self.ahead) and n in self.rel:
             self.unit = 0.7 * self.unit + 0.3 * seconds / self.rel[n]
         else:
-            r = seconds / self.unit
-            self.rel[n] = r if n not in self.rel else 0.6 * self.rel[n] + 0.4 * r
+            # the middle of the last five: one slow pass (the machine holds
+            # its processor back for a moment, a page comes off the drive)
+            # must not make drafting look expensive and switch it off
+            got = self.rels.setdefault(n, [])
+            got.append(seconds / self.unit)
+            del got[:-5]
+            self.rel[n] = sorted(got)[len(got) // 2]
 
     def _saw(self, right: bool) -> None:
         self.seen += 1

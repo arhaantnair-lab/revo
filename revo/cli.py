@@ -1677,6 +1677,47 @@ def pull_draft_head(cfg: Config, spec, gguf, args, free_gb: float):
     return p
 
 
+def pull_draft_model(cfg: Config, spec, args, free_gb: float):
+    """A big model gets a small one that drafts for it: the 4B of its family
+    (M.default_drafter), fetched with it. Skipped with --no-draft,
+    REVO_DRAFT=0, draft = false or a draft_model of your own. Never fails
+    the pull. Returns its path, the file it would fetch (--dry-run) or None."""
+    from .native import draft
+    if getattr(args, "no_draft", False) or not draft.enabled(cfg) \
+            or (cfg.draft_model or "").strip().lower() not in ("", "auto"):
+        return None
+    small = M.default_drafter(spec)
+    if small is None:
+        return None
+    have = hub.find_local_spec(small)
+    if have is not None:
+        return have
+    try:
+        files = M.available_quants(small)
+    except Exception:
+        files = []
+    ok = [f for f in files if engine_for(small, f.quant) == "revo"]
+    g = hub.best_fit(ok, 1e9, want="q4_k_m") or hub.best_fit(ok, 4.0)
+    if g is None:
+        return None
+    why = (f"{small.alias} @ {g.quant} ({g.size_gb:.1f} GB): a small model "
+           f"that guesses tokens ahead for {spec.alias} to check")
+    if hub.disk_room_gb(g.size_gb, free_gb) < 0:
+        ui.warn(f"no room on the drive for {why}")
+        return None
+    if getattr(args, "dry_run", False):
+        ui.info(f"would also download {why} (--no-draft to skip)")
+        return g
+    ui.info(f"also fetching {why} (--no-draft to skip)")
+    try:
+        p = hub.download(g.repo or small.repo, g)
+    except Exception as e:
+        ui.warn(f"its download failed ({e}); {spec.alias} runs without it")
+        return None
+    ui.ok(f"draft model at {p}")
+    return p
+
+
 def cmd_pull(cfg: Config, args) -> int:
     ensure_dirs()
     hw = detect()
@@ -1730,6 +1771,7 @@ def cmd_pull(cfg: Config, args) -> int:
     if hub.find_local(gguf.repo, gguf.quant) is not None:
         ui.ok("already downloaded")
         pull_draft_head(cfg, spec, gguf, args, free)
+        pull_draft_model(cfg, spec, args, free)
         return 0
     room = hub.disk_room_gb(gguf.size_gb, free)
     if room < 0:
@@ -1753,6 +1795,7 @@ def cmd_pull(cfg: Config, args) -> int:
         ui.info(f"would download from {gguf.repo or spec.repo}; "
                 f"{room:.0f} GB would stay free")
         pull_draft_head(cfg, spec, gguf, args, free - gguf.size_gb)
+        pull_draft_model(cfg, spec, args, free - gguf.size_gb)
         return 0
 
     def prog(i, n, rel):
@@ -1765,6 +1808,7 @@ def cmd_pull(cfg: Config, args) -> int:
         return 1
     ui.ok(f"downloaded to {path}")
     pull_draft_head(cfg, spec, gguf, args, free - gguf.size_gb)
+    pull_draft_model(cfg, spec, args, free - gguf.size_gb)
 
     if spec.vision or getattr(args, "vision", False):
         projs = hub.list_projectors(spec.repo)

@@ -1277,6 +1277,26 @@ DRAFT_ACCEPT_GENERIC = 0.65
 DRAFT_ACCEPT_MTP = 0.85
 
 
+DRAFTER_MIN_B = 16.0      # models this big and up get a small drafter by default
+DRAFTER_MAX_B = 5.0       # "a 4B": the family's largest plain model up to this size
+
+
+def default_drafter(spec: ModelSpec) -> Optional[ModelSpec]:
+    """The small model that drafts for `spec` unless another is named: the
+    4B of its own family (the same tokenizer), for models of 16B and up.
+    None when the family has no such model."""
+    if spec.params_b < DRAFTER_MIN_B or spec.kind == "embed":
+        return None
+    sib = [m for m in REGISTRY.values()
+           if m.family == spec.family and m.alias != spec.alias
+           and m.kind == "chat" and not m.is_moe and not m.vision
+           and not m.experimental and not m.custom
+           and "thinking" not in m.alias
+           and m.params_b <= DRAFTER_MAX_B
+           and m.arch in RUNNABLE_ARCH and m.family not in UNRUNNABLE_FAMILY]
+    return max(sib, key=lambda m: m.params_b) if sib else None
+
+
 def _pick_draft(hw: HW, spec: ModelSpec, chosen, pool_gb: float, prefer: str,
                 place: "Placement"):
     """Choose a draft model, or explain why speculative decoding is skipped."""

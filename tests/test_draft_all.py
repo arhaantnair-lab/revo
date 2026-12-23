@@ -734,3 +734,43 @@ def test_a_matrix_on_k_inputs_gives_the_bits_of_k_products(type_, bsz, dpos):
                 finally:
                     lib.rc_kshare(1)
                 assert np.array_equal(got, want), (type_, K, share, b is not None)
+
+
+# -- the default small model: the family's 4B --------------------------------
+def test_a_big_model_gets_its_familys_4b_as_drafter():
+    from revo import models as M
+    assert M.default_drafter(M.resolve("qwen3.5-35b-a3b")).alias == "qwen3.5-4b"
+    assert M.default_drafter(M.resolve("qwen3-30b-a3b")).alias == "qwen3-4b"
+    assert M.default_drafter(M.resolve("qwen3.5-4b")) is None      # too small to need one
+    assert M.default_drafter(M.resolve("gpt-oss-20b")) is None     # no 4B in its family
+
+
+def test_the_default_draft_model_is_used_only_when_present_and_it_fits(tmp_path, monkeypatch):
+    from revo import hub, models as M
+    from revo.config import Config
+    monkeypatch.delenv("REVO_DRAFT_MODEL", raising=False)
+    big = M.resolve("qwen3.5-35b-a3b")
+    cfg = Config()
+    monkeypatch.setattr(hub, "find_local_spec", lambda s, quant="": None)
+    p, why = draft.find_draft_model(cfg, spec=big)
+    assert p is None and "revo pull qwen3.5-4b" in why
+    f = tmp_path / "small.gguf"
+    f.write_bytes(b"x" * 1024)
+    monkeypatch.setattr(hub, "find_local_spec", lambda s, quant="": f)
+    monkeypatch.setattr(draft, "_free_gb", lambda: 8.0)
+    assert draft.find_draft_model(cfg, spec=big) == (f, "")
+    monkeypatch.setattr(draft, "_free_gb", lambda: 0.2)
+    p, why = draft.find_draft_model(cfg, spec=big)
+    assert p is None and "GB is free" in why
+    cfg.draft_model = "none"
+    assert draft.find_draft_model(cfg, spec=big) == (None, "")
+
+
+def test_one_slow_pass_does_not_switch_drafting_off():
+    class M_:                      # only what the Speculator's timing touches
+        pass
+    s = draft.Speculator(M_(), draft.Drafter(), clock=lambda: 0.0)
+    s.unit, s.rel[0], s.tries[1] = 1.0, 1.0, 1
+    for sec in (1.3, 1.3, 9.0, 1.3, 1.3):
+        s._timed(1, sec)
+    assert s.rel[1] == pytest.approx(1.3)
