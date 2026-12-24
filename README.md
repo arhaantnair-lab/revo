@@ -13,6 +13,7 @@ revo                      # start chatting; it picks the best model for your box
 revo "fix the test in src/parser.py"
 revo plan --all           # what it would run on every class of machine
 revo serve --lan          # host models for your other computers
+revo claude               # Claude Code, with a revo model on this machine answering
 ```
 
 ---
@@ -186,6 +187,7 @@ Inside the terminal chat, `/hub` shows the same hub: `/hub info 30b`,
 | `revo hw` | hardware report; `--measure` for a bandwidth probe |
 | `revo bench` | measured throughput of the running engine, end to end |
 | `revo serve` | host models for other machines; `--lan` to expose |
+| `revo claude` | run Claude Code with a revo model on this machine answering |
 | `revo connect <url>` | pair with a host; `--save` to make it the default |
 | `revo doctor` | diagnose the installation |
 | `revo sessions` | past sessions and memory stats |
@@ -1290,9 +1292,61 @@ policy, and posts results back. The host never touches your files and your
 laptop never needs the 12 GB of weights.
 
 The host also speaks the OpenAI API (`/v1/chat/completions`,
-`/v1/embeddings`, `/v1/models`), so any other client works against it
-unchanged. Auth is a bearer token; it refuses to bind a non-loopback address
+`/v1/embeddings`, `/v1/models`) and the Messages API (`/v1/messages`), so
+other clients work against it unchanged. Auth is a bearer token; it refuses to bind a non-loopback address
 without one.
+
+---
+
+## Claude Code, with a revo model answering
+
+```bash
+revo claude                     # start Claude Code on the model revo picks
+revo claude -m qwen3.5-35b-a3b  # or on a model you name
+revo claude -p "fix the failing test"   # what follows revo's own options is Claude Code's
+```
+
+Claude Code is the program that reads the files, runs the commands and asks
+before it writes; the model that thinks is whatever its server is. `revo
+claude` loads the model, serves it on the loopback address in the shape
+Claude Code talks (`/v1/messages`, the Messages API), points Claude Code at
+it and runs it in the same terminal. When Claude Code exits, the model is
+unloaded. Nothing leaves the machine: Claude Code's telemetry and update
+checks are switched off for the session, and a real `ANTHROPIC_API_KEY` in
+the environment is not passed along.
+
+With a server already running (`revo serve`, on this machine or another),
+`revo claude --print-env` prints the settings to paste instead.
+
+What the server does for this client:
+
+- **The system prompt is read once.** Claude Code opens every request with
+  about 20,000 tokens of instructions and tool descriptions (84,000
+  characters, measured with 23 tools). The state after them is saved to disk
+  the first time, loaded back whenever something else has pushed it out of
+  memory, and after that each turn reads only what is new. A line in that
+  prompt that changes with every request is left out, since with it no two
+  prompts would start alike.
+- **Claude Code is told how much the model holds** (`CLAUDE_CODE_MAX_CONTEXT_TOKENS`),
+  so it shortens a long conversation in time. A prompt that still does not
+  fit is refused before anything is streamed, with the words Claude Code
+  recognises ("Prompt is too long"), and it shortens and asks again.
+- **The connection stays alive while a long prompt is read**: a ping goes
+  out every ten seconds and at every 512 tokens.
+- **Sampling is revo's own** when the client asks for a model by another
+  service's name; the temperature sent for that other model is not used.
+- Reasoning arrives as thinking blocks, tool calls as `tool_use` blocks,
+  token counts from the model's own tokenizer (`/v1/messages/count_tokens`).
+
+What was checked: the real Claude Code program, run against revo's server
+with a scripted stand-in for the model, took a streamed reply, and took a
+tool call, read the file it named and sent the result back for the final
+answer. What was not: a session with a real model behind it. The first
+prompt is the cost to know about. 20,000 tokens at the 28.7 tokens a second
+this laptop reads on a good day is about twelve minutes, once, before the
+first word; a machine that reads faster waits less in proportion. And a
+model that is not the one Claude Code's prompts were written for will use
+its tools less surely than that one does.
 
 ---
 

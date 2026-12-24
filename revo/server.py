@@ -6,7 +6,9 @@ calls travel back to the CLI as plain OpenAI `tool_calls`, the CLI executes
 them against its own disk under its own approval policy, and posts the results
 back as `tool` messages. So the heavy machine thinks and the laptop acts.
 
-Also speaks the OpenAI API, so any other client works against it unchanged.
+Also speaks the OpenAI API, so any other client works against it unchanged,
+and the Messages API (/v1/messages), which is what Claude Code talks: see
+`revo claude`.
 """
 from __future__ import annotations
 
@@ -26,6 +28,7 @@ from .config import Config, ensure_dirs
 from .engine.base import GenParams
 from .engine.core import CoreEngine
 from .hw import HW, detect
+from . import messages_api as MA
 
 # These must be imported at module scope, not inside create_app(). This file
 # uses `from __future__ import annotations`, so every annotation is a string
@@ -44,6 +47,8 @@ except ImportError:                       # revo still runs without serve deps
         pass
 
 IDLE_UNLOAD_SECONDS = 900
+# a system prompt and tools this long are worth keeping on disk
+MA_WARM_CHARS = 8000
 
 
 @dataclass
@@ -172,7 +177,8 @@ def create_app(cfg: Config, hw: Optional[HW] = None):
         got = request.headers.get("authorization", "")
         if got.lower().startswith("bearer "):
             got = got[7:]
-        got = got or request.headers.get("x-revo-token", "")
+        got = (got or request.headers.get("x-revo-token", "")
+               or request.headers.get("x-api-key", ""))
         if not secrets.compare_digest(got.strip(), cfg.token):
             raise HTTPException(401, "bad or missing token")
 
@@ -375,6 +381,125 @@ def create_app(cfg: Config, hw: Optional[HW] = None):
                 "model": l.alias, "usage": usage, "timings": timings,
                 "choices": [{"index": 0, "message": msg,
                              "finish_reason": "tool_calls" if calls else "stop"}]}
+
+    # ---- the Messages API: Claude Code and clients like it ----------
+    def _local_name(want: str) -> str:
+        """The revo model a request means. A client written for another
+        service asks for that service's model names; those, and anything
+        else revo does not know, mean the model this host serves."""
+        want = (want or "").strip()
+        if not want or want in ("auto", "default") or want.lower().startswith("claude"):
+            return ""
+        try:
+            return M.resolve(want).alias
+        except Exception:
+            return ""
+
+    async def _for_messages(body: dict):
+        want = _local_name(body.get("model") or "")
+        l = await mgr.get(want)
+        l.touch()
+        return l, bool(want)
+
+    def _messages_error(e: Exception):
+        if isinstance(e, FileNotFoundError):
+            return JSONResponse(MA.error_body(str(e), "not_found_error"), 404)
+        return JSONResponse(MA.error_body(f"could not load model: {e}"), 500)
+
+    @app.post("/v1/messages")
+    async def messages(request: Request, _=Depends(auth)):
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(MA.error_body(
+                "the request body is not JSON", "invalid_request_error"), 400)
+        app.state.requests += 1
+        if not body.get("messages"):
+            return JSONResponse(MA.error_body(
+                "messages is required", "invalid_request_error"), 400)
+        try:
+            l, named = await _for_messages(body)
+        except Exception as e:
+            return _messages_error(e)
+
+        # The sampling a client sends is tuned for the model it thinks it is
+        # talking to. It is used only when the client named a revo model.
+        def pick(key: str, default):
+            v = body.get(key) if named else None
+            return default if v is None else v
+        params = GenParams(
+            temperature=float(pick("temperature", cfg.temperature)),
+            top_p=float(pick("top_p", cfg.top_p)),
+            top_k=int(pick("top_k", cfg.top_k)),
+            min_p=cfg.min_p, repeat_penalty=cfg.repeat_penalty,
+            max_tokens=int(body.get("max_tokens") or cfg.max_tokens or 0),
+            stop=[s for s in (body.get("stop_sequences") or [])
+                  if isinstance(s, str)],
+        )
+        params.thinking = MA.wants_thinking(body)
+        msgs = MA.convert_messages(body)
+        tools = MA.convert_tools(body.get("tools"), body.get("tool_choice"))
+        system = msgs[0]["content"] if msgs and msgs[0]["role"] == "system" else ""
+
+        # A prompt the model has no room for is refused before anything is
+        # streamed, in the words Claude Code knows: it then shortens the
+        # conversation and asks again.
+        n_ctx = int(getattr(l.engine, "n_ctx", 0) or 0)
+        render = getattr(l.engine, "_render", None)
+        if n_ctx and render is not None:
+            try:
+                text = render(msgs, params, tools or None)
+                if len(text) >= n_ctx:        # a token is at least a character
+                    n = len(await l.engine.tokenize(text))
+                    if n + 1 >= n_ctx:
+                        return JSONResponse(MA.error_body(
+                            f"Prompt is too long: {n} tokens > {n_ctx - 1} "
+                            "maximum", "invalid_request_error"), 400)
+            except Exception:
+                pass
+
+        async def chunks():
+            # A long system prompt with its tools is the same every turn, so
+            # the state after it is kept on disk: when another request has
+            # pushed it out of memory it is loaded back, not read again.
+            warm = getattr(l.engine, "warm_prefix", None)
+            if warm is not None and (len(system) + sum(
+                    len(json.dumps(t)) for t in tools)) >= MA_WARM_CHARS:
+                try:
+                    await warm(system, tools or None)
+                except Exception:
+                    pass
+            async for ch in l.engine.chat(msgs, params, tools=tools or None):
+                yield ch
+
+        def count(usage: dict) -> None:
+            app.state.tokens_out += int(usage.get("output_tokens") or 0)
+
+        if body.get("stream"):
+            return StreamingResponse(
+                MA.stream_events(chunks(), l.alias, on_usage=count),
+                media_type="text/event-stream",
+                headers={"cache-control": "no-cache", "x-revo-model": l.alias})
+        try:
+            return await MA.collect(chunks(), l.alias, on_usage=count)
+        except Exception as e:
+            return JSONResponse(MA.error_body(f"{type(e).__name__}: {e}"), 500)
+
+    @app.post("/v1/messages/count_tokens")
+    async def count_tokens(request: Request, _=Depends(auth)):
+        try:
+            body = await request.json()
+            l, _named = await _for_messages(body)
+        except Exception as e:
+            return _messages_error(e)
+        msgs = MA.convert_messages(body)
+        tools = MA.convert_tools(body.get("tools"), body.get("tool_choice"))
+        render = getattr(l.engine, "_render", None)
+        if render is not None:
+            text = render(msgs, GenParams(), tools or None)
+        else:
+            text = json.dumps([msgs, tools])
+        return {"input_tokens": len(await l.engine.tokenize(text))}
 
     @app.post("/v1/embeddings")
     async def embeddings(body: dict, _=Depends(auth)):

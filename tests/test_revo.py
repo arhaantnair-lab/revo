@@ -2960,3 +2960,258 @@ def test_a_weak_charger_is_named_and_a_normal_one_is_not():
     assert power.weak_charger(dict(weak, charging=False, watts=0.0)) == ""
     assert power.weak_charger(dict(weak, mains=False)) == ""
     assert power.weak_charger({}) == ""
+
+
+# ---- the Messages API and `revo claude` ----------------------------------
+import asyncio                                        # noqa: E402
+from revo.cli import build_parser                     # noqa: E402
+
+def test_a_messages_request_becomes_the_engines_messages():
+    from revo import messages_api as MA
+    body = {
+        "system": [
+            {"type": "text", "text": "x-anthropic-billing-header: cc=1; h=abc"},
+            {"type": "text", "text": "You are a coding agent.",
+             "cache_control": {"type": "ephemeral"}}],
+        "messages": [
+            {"role": "user", "content": "list the files"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "hm", "signature": "s"},
+                {"type": "text", "text": "Looking."},
+                {"type": "tool_use", "id": "toolu_1", "name": "Bash",
+                 "input": {"command": "ls"}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1",
+                 "content": [{"type": "text", "text": "a.py"}]},
+                {"type": "text", "text": "and now?"}]},
+            {"role": "system", "content": "a note part-way through"},
+        ]}
+    got = MA.convert_messages(body)
+    assert got[0] == {"role": "system", "content": "You are a coding agent."}
+    assert got[1] == {"role": "user", "content": "list the files"}
+    assert got[2]["content"] == "Looking."
+    call = got[2]["tool_calls"][0]
+    assert call["id"] == "toolu_1" and call["function"]["name"] == "Bash"
+    assert json.loads(call["function"]["arguments"]) == {"command": "ls"}
+    assert got[3] == {"role": "tool", "tool_call_id": "toolu_1", "content": "a.py"}
+    # a note part-way through joins the turn beside it: some chat formats
+    # refuse two turns in a row from the same side
+    assert got[4] == {"role": "user",
+                      "content": "and now?\n\na note part-way through"}
+    assert len(got) == 5
+
+    tools = MA.convert_tools([
+        {"name": "Bash", "description": "run", "input_schema": {
+            "type": "object", "properties": {"command": {"type": "string"}}}},
+        {"type": "web_search_20250305", "name": "web_search"}])
+    assert [t["function"]["name"] for t in tools] == ["Bash"]
+    assert tools[0]["function"]["parameters"]["properties"]["command"]
+    assert MA.convert_tools([{"name": "Bash", "input_schema": {}}],
+                            {"type": "none"}) == []
+    assert MA.wants_thinking({}) is None
+    assert MA.wants_thinking({"thinking": {"type": "adaptive"}}) is True
+    assert MA.wants_thinking({"thinking": {"type": "disabled"}}) is False
+
+
+class _MsgEngine:
+    """Stands in for the engine behind /v1/messages."""
+    n_ctx = 4096
+
+    def __init__(self):
+        self.seen = []
+        self.warmed = []
+
+    async def warm_prefix(self, system, tools, on_progress=None):
+        self.warmed.append((system, tools))
+        return {"source": "computed"}
+
+    def _render(self, messages, params, tools):
+        return " ".join(m.get("content") or "" for m in messages)
+
+    async def tokenize(self, text):
+        return text.split()
+
+    async def chat(self, messages, params, tools=None):
+        from revo.engine.base import ChatChunk
+        self.seen.append((messages, params, tools))
+        yield ChatChunk(progress={"processed": 0, "total": 9, "cache": 0})
+        yield ChatChunk(reasoning="thinking it over")
+        yield ChatChunk(text="\n\n")
+        yield ChatChunk(text="Hello")
+        yield ChatChunk(text=" there")
+        calls = ([{"id": "call_1", "name": "Bash",
+                   "arguments": '{"command": "ls"}'}] if tools else [])
+        yield ChatChunk(done=True, tool_calls=calls,
+                        stop_reason="tool_calls" if calls else "stop",
+                        usage={"prompt_tokens": 9, "completion_tokens": 4},
+                        timings={"cache_n": 6})
+
+
+def _messages_client(token=""):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from revo import server as S
+    cfg = Config()
+    cfg.token = token
+    cfg.host = "127.0.0.1"
+    from revo.hw import detect
+    app = S.create_app(cfg, hw=detect())
+    eng = _MsgEngine()
+    asked = []
+
+    async def get(alias="", prefer="balanced", embedding=False):
+        asked.append(alias)
+        return S.Loaded("fake-model", eng, None)
+    app.state.mgr.get = get
+    return TestClient(app), eng, asked
+
+
+def _events(text):
+    out = []
+    for block in text.strip().split("\n\n"):
+        lines = dict(l.split(": ", 1) for l in block.split("\n"))
+        out.append((lines["event"], json.loads(lines["data"])))
+    return out
+
+
+def test_the_messages_endpoint_streams_the_events_claude_code_reads():
+    client, eng, asked = _messages_client()
+    body = {"model": "claude-sonnet-5-5", "max_tokens": 100, "stream": True,
+            "temperature": 1.0,
+            "system": "sys", "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "Bash", "description": "run", "input_schema": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}}}}]}
+    r = client.post("/v1/messages", json=body)
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/event-stream")
+    ev = _events(r.text)
+    names = [n for n, _ in ev]
+    assert names == [
+        "message_start", "ping",
+        "content_block_start", "content_block_delta", "content_block_delta",
+        "content_block_stop",
+        "content_block_start", "content_block_delta", "content_block_delta",
+        "content_block_stop",
+        "content_block_start", "content_block_delta", "content_block_stop",
+        "message_delta", "message_stop"]
+    assert ev[0][1]["message"]["model"] == "fake-model"
+    assert ev[2][1]["content_block"]["type"] == "thinking"
+    assert ev[4][1]["delta"]["type"] == "signature_delta"
+    assert ev[6][1]["content_block"] == {"type": "text", "text": ""}
+    # the blank lines a model starts with are not shown
+    assert ev[7][1]["delta"] == {"type": "text_delta", "text": "Hello"}
+    tool = ev[10][1]["content_block"]
+    assert tool["type"] == "tool_use" and tool["name"] == "Bash"
+    assert tool["id"].startswith("toolu_") and tool["input"] == {}
+    assert json.loads(ev[11][1]["delta"]["partial_json"]) == {"command": "ls"}
+    assert [d["index"] for n, d in ev if n == "content_block_start"] == [0, 1, 2]
+    end = ev[13][1]
+    assert end["delta"]["stop_reason"] == "tool_use"
+    assert end["usage"] == {"input_tokens": 3, "cache_read_input_tokens": 6,
+                            "cache_creation_input_tokens": 0, "output_tokens": 4}
+    # a name from another service means the model this host serves, and the
+    # sampling sent for that other model is not used
+    assert asked == [""]
+    messages, params, tools = eng.seen[0]
+    assert params.temperature == Config().temperature
+    assert params.max_tokens == 100
+    assert tools[0]["function"]["name"] == "Bash"
+
+
+def test_the_messages_endpoint_answers_whole_and_counts_tokens():
+    client, eng, asked = _messages_client(token="secret")
+    body = {"model": "claude-haiku-5-5", "max_tokens": 50,
+            "messages": [{"role": "user", "content": "one two three"}]}
+    assert client.post("/v1/messages", json=body).status_code == 401
+    key = {"x-api-key": "secret"}
+    r = client.post("/v1/messages", json=body, headers=key)
+    assert r.status_code == 200
+    msg = r.json()
+    assert msg["type"] == "message" and msg["role"] == "assistant"
+    assert msg["stop_reason"] == "end_turn"
+    assert [b["type"] for b in msg["content"]] == ["thinking", "text"]
+    assert msg["content"][1]["text"] == "Hello there"
+    assert msg["usage"]["output_tokens"] == 4
+
+    r = client.post("/v1/messages/count_tokens", json=body,
+                    headers={"authorization": "Bearer secret"})
+    assert r.json() == {"input_tokens": 3}
+
+    r = client.post("/v1/messages", json={"model": "x"}, headers=key)
+    assert r.status_code == 400
+    assert r.json()["error"]["type"] == "invalid_request_error"
+
+
+def test_a_long_system_prompt_is_kept_and_a_short_one_is_not():
+    client, eng, _ = _messages_client()
+    short = {"model": "claude", "max_tokens": 5, "system": "brief",
+             "messages": [{"role": "user", "content": "hi"}]}
+    client.post("/v1/messages", json=short)
+    assert eng.warmed == []
+    client.post("/v1/messages", json=dict(short, system="rules " * 3000))
+    assert len(eng.warmed) == 1 and eng.warmed[0][0].startswith("rules")
+
+
+def test_a_silent_stream_is_kept_alive():
+    from revo import messages_api as MA
+    from revo.engine.base import ChatChunk
+
+    async def slow():
+        await asyncio.sleep(0.25)
+        yield ChatChunk(text="late")
+
+    async def go():
+        return [x async for x in MA.with_keepalive(slow(), every=0.1)]
+    got = asyncio.run(go())
+    assert got[0] is None and got[-1].text == "late"
+
+
+def test_an_engine_error_mid_stream_is_an_error_event():
+    from revo import messages_api as MA
+    from revo.engine.base import ChatChunk
+
+    async def broken():
+        yield ChatChunk(text="so far")
+        raise RuntimeError("prompt is 9,000 tokens but the context is 4,096")
+
+    async def go():
+        return "".join([e async for e in MA.stream_events(broken(), "m")])
+    ev = _events(asyncio.run(go()))
+    assert ev[-1][0] == "error"
+    assert "context" in ev[-1][1]["error"]["message"]
+    assert ev[-2][0] == "content_block_stop"
+
+
+def test_claude_code_is_pointed_at_revo_and_keeps_what_was_set():
+    from revo import claude_code as CC
+    env = CC.claude_env("http://127.0.0.1:9", "", "qwen3.5-35b-a3b", ctx=32768,
+                        base={"ANTHROPIC_API_KEY": "sk-real",
+                              "API_TIMEOUT_MS": "5"})
+    assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:9"
+    assert env["ANTHROPIC_AUTH_TOKEN"] == "revo"
+    assert "ANTHROPIC_API_KEY" not in env
+    assert env["ANTHROPIC_MODEL"] == "qwen3.5-35b-a3b"
+    assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "qwen3.5-35b-a3b"
+    assert env["API_TIMEOUT_MS"] == "5"
+    assert env["CLAUDE_CODE_ATTRIBUTION_HEADER"] == "0"
+    lines = CC.shell_lines(env, "sh")
+    assert "export ANTHROPIC_BASE_URL='http://127.0.0.1:9'" in lines
+    assert CC.split_args(["-m", "x", "--print-env", "-p", "hello", "-m", "y"]) == (
+        ["-m", "x", "--print-env"], ["-p", "hello", "-m", "y"])
+    assert CC.split_args(["--", "--resume"]) == ([], ["--resume"])
+    args = build_parser().parse_args(["claude", "-m", "x"])
+    assert args.model == "x" and args.claude_args == []
+
+
+def test_a_prompt_with_no_room_is_refused_in_words_claude_code_knows():
+    client, eng, _ = _messages_client()
+    eng.n_ctx = 50
+    body = {"model": "claude", "max_tokens": 5, "stream": True,
+            "messages": [{"role": "user", "content": "word " * 80}]}
+    r = client.post("/v1/messages", json=body)
+    assert r.status_code == 400
+    err = r.json()["error"]
+    assert err["type"] == "invalid_request_error"
+    assert err["message"].startswith("Prompt is too long: 80 tokens > 49")
+    assert eng.seen == []

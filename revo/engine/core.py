@@ -1168,6 +1168,18 @@ class CoreEngine(Engine):
 
     def _prefix_tokens(self, system: str, tools: Optional[list]) -> list[int]:
         """The tokens every conversation with this system prompt starts with."""
+        # worked out once per system prompt: a server asks on every request
+        memo = self.__dict__.setdefault("_prefix_memo", {})
+        key = self.prefix_key(system, tools)
+        if key in memo:
+            return list(memo[key])
+        got = self._prefix_tokens_now(system, tools)
+        if len(memo) >= 4:
+            memo.pop(next(iter(memo)))
+        memo[key] = got
+        return list(got)
+
+    def _prefix_tokens_now(self, system: str, tools: Optional[list]) -> list[int]:
         params = GenParams(thinking=False)
         tok = self.model.tok
         a = tok.encode(self._render(

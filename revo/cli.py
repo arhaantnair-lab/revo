@@ -1739,6 +1739,11 @@ def cmd_app(cfg: Config, args) -> int:
     return app_mod.serve(cfg, args)
 
 
+def cmd_claude(cfg: Config, args) -> int:
+    from . import claude_code
+    return claude_code.run(cfg, args)
+
+
 def pull_draft_head(cfg: Config, spec, gguf, args, free_gb: float):
     """A model whose architecture the engine can draft for: fetch its draft
     head too, into the place the engine looks (hub.draft_dir). Skipped with
@@ -1966,6 +1971,8 @@ def cmd_serve(cfg: Config, args) -> int:
         ui.info(f"listening on http://{host}:{port} "
                 f"(loopback only; pass --lan to expose)")
     ui.info("tools execute on the client, not here")
+    ui.info("Claude Code can use this server: `revo claude --print-env` "
+            "prints its settings")
     try:
         serve(cfg, host=host, port=port)
     except KeyboardInterrupt:
@@ -2364,6 +2371,17 @@ def build_parser() -> argparse.ArgumentParser:
                     help="bind 0.0.0.0 so other machines can connect")
     sv.add_argument("-m", "--model", default="", help="default model to serve")
 
+    cc = sub.add_parser("claude", help="run Claude Code with a revo model "
+                                       "on this machine answering")
+    cc.add_argument("-m", "--model", default="", help="the model to use")
+    cc.add_argument("-c", "--ctx", type=int, default=0)
+    cc.add_argument("--port", type=int, default=0)
+    cc.add_argument("--print-env", action="store_true",
+                    help="print the settings for use with `revo serve` "
+                         "and stop")
+    cc.add_argument("claude_args", nargs=argparse.REMAINDER,
+                    help="everything else is passed to claude")
+
     cn = sub.add_parser("connect", help="test and save a remote host")
     cn.add_argument("url")
     cn.add_argument("--token", default="")
@@ -2414,7 +2432,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-KNOWN = {"app", "rm", "chat", "run", "setup", "pull", "models", "plan", "hw", "bench", "hub",
+KNOWN = {"claude", "app", "rm", "chat", "run", "setup", "pull", "models", "plan", "hw", "bench", "hub",
          "serve", "connect", "config", "doctor", "sessions"}
 
 
@@ -2433,7 +2451,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not argv:
         argv = ["chat"]
 
+    for_claude: list[str] = []
+    if argv[0] == "claude":
+        # what follows revo's own options belongs to Claude Code, dashes and all
+        from .claude_code import split_args
+        own, for_claude = split_args(argv[1:])
+        argv = ["claude"] + own
     args = parser.parse_args(argv)
+    if for_claude:
+        args.claude_args = for_claude
     cfg = Config.load()
     if getattr(args, "remote", ""):
         cfg.remote = args.remote
@@ -2444,7 +2470,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     sync = {"hw": cmd_hw, "plan": cmd_plan, "models": cmd_models,
             "setup": cmd_setup, "pull": cmd_pull, "serve": cmd_serve,
             "config": cmd_config, "doctor": cmd_doctor, "hub": cmd_hub,
-            "rm": cmd_hub, "sessions": cmd_sessions, "app": cmd_app}
+            "rm": cmd_hub, "sessions": cmd_sessions, "app": cmd_app,
+            "claude": cmd_claude}
     acmd = {"chat": cmd_chat, "run": cmd_run, "bench": cmd_bench,
             "connect": cmd_connect}
 
