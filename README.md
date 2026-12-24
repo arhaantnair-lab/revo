@@ -192,7 +192,7 @@ Inside the terminal chat, `/hub` shows the same hub: `/hub info 30b`,
 | `revo doctor` | diagnose the installation |
 | `revo sessions` | past sessions and memory stats |
 
-In chat, `/help` lists all 24 slash commands (`/plan`, `/stats`, `/approve`,
+In chat, `/help` lists all 25 slash commands (`/plan`, `/stats`, `/approve`,
 `/think`, `/compact`, `/recall`, `/resume`, `/diff`, `/init`, `/commands`,
 `/hooks`, `/mcp`, `/bench`, …), and your own on top of those.
 
@@ -1432,6 +1432,33 @@ files is ordinary work and is never blocked.
 
 This matters more here than on a hosted model, for an unglamorous reason:
 smaller models loop more, and this CLI is built to run them.
+
+A reply that was cut off, interrupted or stopped short is taken up again with
+`/continue` (words after it are passed along as a note).
+
+### Thinking, shown and handed back
+
+The model's thinking is printed as it comes, in grey above the answer.
+`--hide-reasoning`, or `revo config set show_reasoning false`, shows a count
+of thinking tokens instead.
+
+The thinking is also kept with the reply and handed back to the model as
+`reasoning_content`. Qwen's chat format shows a model its own thinking for
+the steps of the task in hand and drops it once the person speaks again;
+revo used to drop it always, so after every tool call the prompt no longer
+matched what the model had written. On a Qwen3.5 file, whose layers keep a
+running state that can only be wound back to a saved copy, that meant the
+**whole prompt was read again after each tool result**. Measured on the 35B,
+one tool call in a 579-token conversation:
+
+| After the tool result | Tokens read again |
+|---|---|
+| before | 579 (all of it) |
+| a copy of the state kept four tokens short of the prompt's end | 211 |
+| and the thinking handed back | 25 (the tool result itself) |
+
+With a real system prompt and tools the first row is thousands of tokens
+per tool call, which is what "reading the result" for minutes was.
 
 ### Sub-agents
 

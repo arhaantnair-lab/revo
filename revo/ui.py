@@ -202,6 +202,7 @@ class StreamRenderer:
         self.reasoning: list[str] = []
         self._in_reasoning = False
         self._started = False
+        self._seen_text = False
         self._t0 = 0.0
         self._chars = 0
         self._live = None
@@ -284,6 +285,13 @@ class StreamRenderer:
             self._t0 = time.perf_counter()
         self.buf.append(s)
         self._chars += len(s)
+        if not self._seen_text:
+            # the blank lines a reply opens with, after its thinking, are
+            # not shown: they would sit as a gap under the grey text
+            if not s.strip():
+                return
+            self._seen_text = True
+            s = s.lstrip("\n")
         if self._open():
             self._in_reasoning = False
             self._feed(s, "")
@@ -301,8 +309,11 @@ class StreamRenderer:
             return
         if self._open():
             if not self._in_reasoning:
+                if not s.strip():
+                    return
                 self._in_reasoning = True
                 self._feed("thinking ", C_THINK)
+                s = s.lstrip("\n")
             self._feed(s, C_THINK)
             return
         if not self._in_reasoning:

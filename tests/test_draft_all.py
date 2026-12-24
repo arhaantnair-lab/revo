@@ -774,3 +774,27 @@ def test_one_slow_pass_does_not_switch_drafting_off():
     for sec in (1.3, 1.3, 9.0, 1.3, 1.3):
         s._timed(1, sec)
     assert s.rel[1] == pytest.approx(1.3)
+
+
+def test_a_prompt_is_not_read_again_for_its_last_tokens(tmp_path, monkeypatch):
+    """A prompt ends by opening the reply, and the next prompt writes that
+    opening differently, so the two part a token or two before the end. A
+    model with running state can only go back to a copy of it: one is kept
+    just short of the end, or the whole prompt would be read again."""
+    from revo.native import fast
+    rng = np.random.default_rng(67)
+    path, V = _old_delta(tmp_path, rng)
+    monkeypatch.setattr(fast, "BATCH", 16)
+    a, b = _two(path)
+    try:
+        prompt = [int(x) for x in rng.integers(0, V, 50)]
+        b.reset()
+        b.forward(prompt)
+        kept = b.truncate(48)
+        assert kept == 50 - fast.BATCH_TAIL
+        got = b.forward(prompt[kept:48] + [9])
+        a.reset()
+        want = a.forward(prompt[:48] + [9])
+        assert np.allclose(got[-1], want[-1], atol=2e-3)
+    finally:
+        a.close(); b.close()

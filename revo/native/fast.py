@@ -46,6 +46,7 @@ CHUNK = 64            # tokens per forward step when reading a prompt
 BATCH = 512           # the same, for models read a layer at a time (_prompt_batch)
 BATCH_MIN = 16        # shorter prompts go token by token
 BATCH_TAIL = 4        # the last tokens always do: they warm the expert cache
+SNAPS_KEPT = 8        # copies of a running state kept to go back to
 _BLOCK_PARTS = (
     "attn_norm.weight", "ffn_norm.weight", "attn_q_norm.weight",
     "attn_k_norm.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight",
@@ -1397,7 +1398,7 @@ class FastModel:
             return
         self._snaps[self.pos] = (self.rconv.copy(), self.rS.copy()) + (
             (self.ple_hist.copy(), list(self._ple_prev)) if self.ple is not None else ())
-        for old in sorted(self._snaps)[:-3]:       # keep the newest three
+        for old in sorted(self._snaps)[:-SNAPS_KEPT]:
             del self._snaps[old]
 
     def truncate(self, n: int) -> int:
@@ -2056,6 +2057,13 @@ class FastModel:
             for i, tid in enumerate(token_ids):
                 if i < done:
                     continue
+                if i == n - BATCH_TAIL and i > 0:
+                    # The next prompt seldom keeps this one's last tokens:
+                    # a prompt ends by opening the reply, and once the reply
+                    # is history that opening is written differently. A copy
+                    # taken at the very end would then be one token too far,
+                    # and the whole prompt would be read again.
+                    self.snapshot()
                 last = i == n - 1
                 lg = self._decode_one(int(tid), want_logits=all_logits or last)
                 if lg is not None:

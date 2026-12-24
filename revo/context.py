@@ -43,6 +43,11 @@ class Turn:
     pinned: bool = False
     artifact: str = ""
     kind: str = "turn"              # turn | chronicle | retrieval | tool
+    # what the model reasoned before this reply. A chat format shows it back
+    # to the model for the steps of the task in hand and drops it afterwards;
+    # without it the prompt differs from what the model wrote, and everything
+    # the engine had already read has to be read again.
+    reasoning: str = ""
 
     def to_message(self) -> dict:
         m: dict = {"role": self.role}
@@ -54,6 +59,8 @@ class Turn:
                 m["name"] = self.name
             return m
         m["content"] = self.content
+        if self.role == "assistant" and self.reasoning:
+            m["reasoning_content"] = self.reasoning
         if self.tool_calls:
             m["tool_calls"] = [
                 {"id": tc.get("id") or f"call_{i}", "type": "function",
@@ -164,8 +171,10 @@ class ContextManager:
     async def add_user(self, text: str) -> Turn:
         return await self._add(Turn("user", text))
 
-    async def add_assistant(self, text: str, tool_calls: Optional[list] = None) -> Turn:
-        return await self._add(Turn("assistant", text, tool_calls=tool_calls or []))
+    async def add_assistant(self, text: str, tool_calls: Optional[list] = None,
+                            reasoning: str = "") -> Turn:
+        return await self._add(Turn("assistant", text, tool_calls=tool_calls or [],
+                                    reasoning=reasoning))
 
     async def add_tool_result(self, name: str, call_id: str, content: str,
                               artifact: str = "") -> Turn:

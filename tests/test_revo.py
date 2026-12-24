@@ -3215,3 +3215,27 @@ def test_a_prompt_with_no_room_is_refused_in_words_claude_code_knows():
     assert err["type"] == "invalid_request_error"
     assert err["message"].startswith("Prompt is too long: 80 tokens > 49")
     assert eng.seen == []
+
+
+def test_reasoning_goes_back_to_the_model_with_the_reply():
+    from revo.context import Turn
+    from revo import messages_api as MA
+    t = Turn("assistant", "Done.", reasoning="first the file, then the test")
+    assert t.to_message()["reasoning_content"] == "first the file, then the test"
+    assert "reasoning_content" not in Turn("assistant", "Done.").to_message()
+    got = MA.convert_messages({"messages": [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "plan", "signature": ""},
+            {"type": "text", "text": "ok"}]}]})
+    assert got[1] == {"role": "assistant", "content": "ok",
+                      "reasoning_content": "plan"}
+
+
+def test_thinking_is_shown_unless_hidden_and_continue_is_a_command():
+    from revo import cli
+    assert Config().show_reasoning is True
+    p = build_parser()
+    assert p.parse_args(["chat", "--hide-reasoning"]).hide_reasoning is True
+    assert any(l.startswith("/continue") for l in cli.SLASH_HELP.splitlines())
+    assert "where you stopped" in cli.CONTINUE_PROMPT

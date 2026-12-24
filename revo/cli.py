@@ -539,7 +539,7 @@ async def _drive(agent, text: str, show_reasoning: bool = False) -> str:
                     rate = meter.rate()
                     speed = f", {rate:.1f} tok/s" if rate else ""
                     w.update(f"thinking ({thought} tokens so far{speed}; "
-                             f"--show-reasoning to watch)")
+                             f"thinking is hidden)")
                 r.reason(ev.text)
             elif ev.type == "tool_call":
                 w.stop()
@@ -599,8 +599,13 @@ async def _drive(agent, text: str, show_reasoning: bool = False) -> str:
 # ---------------------------------------------------------------------------
 # commands
 # ---------------------------------------------------------------------------
+CONTINUE_PROMPT = ("Continue from exactly where you stopped. Do not repeat "
+                   "what you have already written or done; carry on with the "
+                   "next step.")
+
 SLASH_HELP = """
 /help              this list
+/continue [note]   carry on from where the last reply stopped
 /model [name]      switch to a downloaded model; alone, list them
 /hub [info|add|rm|search] [model]   the model hub: sizes, download, delete
 /models            list every model and what is downloaded
@@ -888,9 +893,13 @@ async def cmd_chat(cfg: Config, args) -> int:
                     if got is not None:
                         agent, plan = got
                     continue
-                if await _slash(agent, plan, cfg, text, args):
-                    break
-                continue
+                if word.lower() != "continue":
+                    if await _slash(agent, plan, cfg, text, args):
+                        break
+                    continue
+                # /continue: a reply that was cut off, interrupted or simply
+                # stopped short is taken up where it ended
+                text = CONTINUE_PROMPT + (" " + rest.strip() if rest.strip() else "")
         text, attached = expand_at_mentions(text)
         if attached:
             ui.info(f"attached {', '.join(attached[:6])}"
@@ -1006,6 +1015,9 @@ async def _slash(agent, plan, cfg: Config, line: str, args) -> bool:
                              quant=quant, limit=20, yes=False, fit=None,
                              dry_run=False, vision=False)
         await asyncio.to_thread(cmd_hub, cfg, ns)
+    elif cmd == "continue":
+        # the chat loop sends this one to the model itself (see cmd_chat)
+        ui.info("/continue carries on the last reply; type it at the prompt")
     elif cmd == "yolo":
         # A plain /yolo flips it, so the same word turns it back off.
         on = (rest.lower() not in ("off", "no", "0", "false") if rest
@@ -2270,7 +2282,11 @@ def build_parser() -> argparse.ArgumentParser:
                         choices=["balanced", "speed", "quality", "code",
                                  "vision"])
         sp.add_argument("--show-reasoning", action="store_true",
-                        help="print the model's thinking")
+                        help="print the model's thinking, in grey above the "
+                             "answer (the default)")
+        sp.add_argument("--hide-reasoning", action="store_true",
+                        help="show a count of thinking tokens instead of "
+                             "the thinking")
         sp.add_argument("--remote", default="", help="use a revo host")
         sp.add_argument("--continue", dest="continue_", action="store_true",
                         help="pick up the most recent session in this folder")
@@ -2465,6 +2481,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         cfg.remote = args.remote
     if getattr(args, "yolo", False):
         cfg.approval = "auto"
+    if hasattr(args, "show_reasoning"):
+        args.show_reasoning = ((args.show_reasoning or cfg.show_reasoning)
+                               and not getattr(args, "hide_reasoning", False))
 
     cmd = args.cmd or "chat"
     sync = {"hw": cmd_hw, "plan": cmd_plan, "models": cmd_models,

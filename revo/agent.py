@@ -444,9 +444,11 @@ class Agent:
                     if chunk.progress:
                         yield Event("progress", data=chunk.progress)
                     if chunk.reasoning:
-                        # Streamed for visibility but deliberately not stored:
-                        # Qwen3 is trained to see only final answers in its
-                        # history, and traces are the bulk of the tokens.
+                        # Kept with the reply and handed back as
+                        # reasoning_content. The model's own chat format
+                        # decides what it sees again: Qwen's shows it for the
+                        # steps of the task in hand and drops it once the
+                        # person speaks again.
                         reasoning_parts.append(chunk.reasoning)
                         yield Event("reasoning", text=chunk.reasoning)
                     if chunk.text:
@@ -479,7 +481,8 @@ class Agent:
                 if calls:
                     full_text = self._XML_CALL.sub("", full_text).strip()
 
-            await self.ctx.add_assistant(full_text, tool_calls=calls)
+            await self.ctx.add_assistant(full_text, tool_calls=calls,
+                                         reasoning="".join(reasoning_parts))
 
             # A model sometimes announces its next action ("Let me write a
             # version without pygame:") and then ends its turn without making

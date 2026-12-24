@@ -100,9 +100,12 @@ def convert_messages(body: dict) -> list[dict]:
             out.append({"role": role, "content": content or ""})
             continue
         if role == "assistant":
-            text, calls = [], []
+            text, calls, thought = [], [], []
             for b in content:
                 if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "thinking":
+                    thought.append(b.get("thinking") or "")
                     continue
                 if b.get("type") == "tool_use":
                     calls.append({"id": b.get("id") or "", "type": "function",
@@ -113,8 +116,12 @@ def convert_messages(body: dict) -> list[dict]:
                                           ensure_ascii=False)}})
                 elif b.get("type") == "text":
                     text.append(b.get("text") or "")
-                # earlier reasoning is not shown to the model again
             msg: dict = {"role": "assistant", "content": "".join(text)}
+            if any(thought):
+                # handed back as it was written: the model's chat format
+                # decides how much of it the model sees again, and a prompt
+                # that matches what the model wrote is not read twice
+                msg["reasoning_content"] = "".join(thought)
             if calls:
                 msg["tool_calls"] = calls
             out.append(msg)

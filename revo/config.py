@@ -88,6 +88,7 @@ class Config:
     repeat_penalty: float = 1.05
     max_tokens: int = 0              # tokens per reply; 0 = no limit (the context is the only bound)
     reasoning: str = "auto"         # auto | always | never  (Qwen3 /think)
+    show_reasoning: bool = True     # the model's thinking, in grey above the answer
 
     # --- context ---------------------------------------------------------
     infinite_context: bool = True
