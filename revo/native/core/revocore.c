@@ -1874,6 +1874,18 @@ static inline float relu_sq(float u, float lim) {
     return u * u;
 }
 
+/* silu(g) * u, each half limited first where the layer says so. Set around
+ * one layer's experts, by the thread that then runs them on the pool. */
+static float g_glu_lim = 0.0f;
+static inline float glu_lim(float g, float u, float lim) {
+    float a = siluf(g);
+    if (lim > 0.0f) {
+        if (a > lim) a = lim;
+        u = u > lim ? lim : (u < -lim ? -lim : u);
+    }
+    return a * u;
+}
+
 static inline float act_glu(int act, float g, float u) {
     if (act == 1) {                       /* gpt-oss: clamped, sharper gate */
         const float x = g < 7.0f ? g : 7.0f;
@@ -1884,7 +1896,7 @@ static inline float act_glu(int act, float g, float u) {
         const float t = tanhf(0.7978845608f * (g + 0.044715f * g * g * g));
         return 0.5f * g * (1.0f + t) * u;
     }
-    return siluf(g) * u;
+    return glu_lim(g, u, g_glu_lim);
 }
 
 /* Mixture of experts for any format, with optional biases.
@@ -2122,7 +2134,7 @@ static void gm_run(void *p, int64_t lo, int64_t hi) {
         for (int64_t r = lo; r < hi; r++) {
             const float g = row_dot(c->type[0], c->w[0] + r * c->nb * b0, c->nb, b0, c->xq, c->xs, c->bs);
             const float u = row_dot(c->type[1], c->w[1] + r * c->nb * b1, c->nb, b1, c->xq, c->xs, c->bs);
-            c->out[r] = siluf(g) * u;
+            c->out[r] = glu_lim(g, u, g_glu_lim);
         }
         return;
     }
@@ -2305,7 +2317,7 @@ static void mo_up(void *p, int64_t lo, int64_t hi) {
                               c->xs + (size_t)t * nbx, c->bs + (size_t)t * nbx * 16);
             float v = row_dot(c->tu, urw, nbx, c->bu, c->xq + (size_t)t * n_embd,
                               c->xs + (size_t)t * nbx, c->bs + (size_t)t * nbx * 16);
-            c->h[(size_t)p0 * n_ff + r] = siluf(g) * v;
+            c->h[(size_t)p0 * n_ff + r] = glu_lim(g, v, g_glu_lim);
             continue;
         }
 #ifdef RC_AVX2
@@ -2331,7 +2343,7 @@ static void mo_up(void *p, int64_t lo, int64_t hi) {
             }
         }
         for (int q = 0; q < cnt; q++)
-            c->h[(size_t)(p0 + q) * n_ff + r] = siluf(hsum_ps8(vg[q])) * hsum_ps8(vu[q]);
+            c->h[(size_t)(p0 + q) * n_ff + r] = glu_lim(hsum_ps8(vg[q]), hsum_ps8(vu[q]), g_glu_lim);
         continue;
 #endif
         for (int q = 0; q < cnt; q++) { ag[q] = 0.0f; au[q] = 0.0f; }
@@ -2352,7 +2364,7 @@ static void mo_up(void *p, int64_t lo, int64_t hi) {
             }
         }
         for (int q = 0; q < cnt; q++)
-            c->h[(size_t)(p0 + q) * n_ff + r] = siluf(ag[q]) * au[q];
+            c->h[(size_t)(p0 + q) * n_ff + r] = glu_lim(ag[q], au[q], g_glu_lim);
     }
 #ifdef RC_AVX2
     _mm_free(vg);
@@ -2879,6 +2891,13 @@ typedef struct {
     const uint8_t *eh;
     int32_t teh, pad8;
     const float *enorm, *hnorm, *shnorm;
+    /* Step 3.5: layers with different numbers of query heads and rotated
+     * dimensions (0 = the model's; a layer with its own n_rot_l has its own
+     * cos/sin too), an `ag` with one row per head instead of one per value,
+     * and limits on what a feed-forward's two halves may reach before they
+     * are multiplied, for the experts and the shared expert (0 = none) */
+    int32_t n_head_l, n_rot_l, ag_heads, pad9;
+    float lim_exp, lim_sh;
 } rc_layer;
 
 typedef struct {
@@ -5384,6 +5403,7 @@ static int experts_any(const rc_model *m, const rc_layer *ly, const float *x,
     }
     if (t0p) { double t_ = rc_now(); g_prof[2] += t_ - *t0p; *t0p = t_; }
     const int64_t per = ly->fused ? 2 * (int64_t)m->n_ff : m->n_ff;
+    g_glu_lim = ly->lim_exp;
     if (m->w_in) {
         /* weight first, expert after: one expert at a time, each on
          * its own scaled copy of the input */
@@ -5409,8 +5429,22 @@ static int experts_any(const rc_model *m, const rc_layer *ly, const float *x,
         rc = moe_any_per(ly->tg, eg, ly->tu, eu, ly->td, ed,
                          ly->bg, ly->bu, ly->bd, ene, m->n_ff, E,
                          x, 1, eex, wts, kk, m->act, tmp, per);
+    g_glu_lim = 0.0f;
     g_pf_skip = 0;
     return rc;
+}
+
+/* what attention put out times the sigmoid of its gate: a gate for every
+ * value, or one for each head */
+static void gate_att(const rc_layer *ly, float *att, const float *g, int nh, int hd) {
+    if (!ly->ag_heads) {
+        for (int i = 0; i < nh * hd; i++) att[i] *= 1.0f / (1.0f + fexpf(-g[i]));
+        return;
+    }
+    for (int h = 0; h < nh; h++) {
+        const float s = 1.0f / (1.0f + fexpf(-g[h]));
+        for (int i = 0; i < hd; i++) att[(size_t)h * hd + i] *= s;
+    }
 }
 
 RC_API int rc_decode_any(const rc_model *m, float *h, int64_t pos, float *logits,
@@ -5472,6 +5506,10 @@ RC_API int rc_decode_any(const rc_model *m, float *h, int64_t pos, float *logits
     for (int L = g_bl_on ? g_bl_L : 0;
          L < (g_bl_on ? g_bl_L + 1 : m->n_layer) && rc == 0; L++) {
         const rc_layer *ly = &m->layers[L];
+        /* this layer's own numbers of heads and rotated dimensions */
+        const int nh = ly->n_head_l > 0 ? ly->n_head_l : m->n_head;
+        const int nrot = ly->n_rot_l > 0 ? ly->n_rot_l : (m->n_rot > 0 ? m->n_rot : hd);
+        const int A = nh * hd, QW = m->q_gate ? 2 * A : A;
         if (g_bl_on && g_bl_part == 2) goto ffn;
         if (!g_bl_on && g_look_depth > 0 && L + g_look_depth < m->n_layer) {
             const rc_layer *fwd = &m->layers[L + g_look_depth];
@@ -5553,9 +5591,9 @@ RC_API int rc_decode_any(const rc_model *m, float *h, int64_t pos, float *logits
         if (m->q_gate)
             for (int j = 0; j < A; j++) att[j] *= 1.0f / (1.0f + fexpf(-wk[j]));
         if (ly->ag) {                    /* q is free by now: the gate goes there */
-            rc = gemv_any(ly->tag, ly->ag, A, E, x, NULL, q, &qv);
+            rc = gemv_any(ly->tag, ly->ag, ly->ag_heads ? nh : A, E, x, NULL, q, &qv);
             if (rc) break;
-            for (int j = 0; j < A; j++) att[j] *= 1.0f / (1.0f + fexpf(-q[j]));
+            gate_att(ly, att, q, nh, hd);
         }
         rc = gemv_any(ly->to, ly->o, E, A, att, ly->bo, ao, &qv);
         if (rc) break;
@@ -5616,7 +5654,7 @@ shexp:
                 rc = gemv_any(ly->tsg, ly->sg, fs, E, x, NULL, fg, &qv);
                 if (!rc) rc = gemv_any(ly->tsu, ly->su, fs, E, x, NULL, fu, &qv);
                 if (rc) break;
-                for (int j = 0; j < fs; j++) fa[j] = siluf(fg[j]) * fu[j];
+                for (int j = 0; j < fs; j++) fa[j] = glu_lim(fg[j], fu[j], ly->lim_sh);
                 rc = gemv_any(ly->tsd, ly->sd, E, fs, fa, NULL, ao, &qv);
                 if (rc) break;
                 const float gsh = ly->sh_gate
@@ -5753,6 +5791,10 @@ RC_API int rc_decode_k(const rc_model *m, int K, const float *h0, int64_t pos, f
 
     for (int L = 0; L < m->n_layer && rc == 0; L++) {
         const rc_layer *ly = &m->layers[L];
+        /* this layer's own numbers of heads and rotated dimensions */
+        const int nh = ly->n_head_l > 0 ? ly->n_head_l : m->n_head;
+        const int nrot = ly->n_rot_l > 0 ? ly->n_rot_l : (m->n_rot > 0 ? m->n_rot : hd);
+        const int A = nh * hd, QW = m->q_gate ? 2 * A : A;
         /* experts read ahead from the drive, for each token as one token does */
         if (g_look_depth > 0 && L + g_look_depth < m->n_layer) {
             const rc_layer *fwd = &m->layers[L + g_look_depth];
@@ -5887,12 +5929,9 @@ RC_API int rc_decode_k(const rc_model *m, int K, const float *h0, int64_t pos, f
             if (rc) break;
             if (ly->ag) {                    /* q is free by now: the gate goes there */
                 for (int j = 0; j < K; j++) yv[j] = tk[j].q;
-                rc = gemv_k1(ly->tag, ly->ag, A, K, yv, E, xin, qv, qv2);
+                rc = gemv_k1(ly->tag, ly->ag, ly->ag_heads ? nh : A, K, yv, E, xin, qv, qv2);
                 if (rc) break;
-                for (int j = 0; j < K; j++) {
-                    float *att = tk[j].att; const float *q = tk[j].q;
-                    for (int i = 0; i < A; i++) att[i] *= 1.0f / (1.0f + fexpf(-q[i]));
-                }
+                for (int j = 0; j < K; j++) gate_att(ly, tk[j].att, tk[j].q, nh, hd);
             }
             for (int j = 0; j < K; j++) { xin[j] = tk[j].att; yv[j] = tk[j].ao; }
             rc = gemv_k1b(ly->to, ly->o, E, ly->bo, K, yv, A, xin, qv, qv2);
@@ -5953,7 +5992,7 @@ RC_API int rc_decode_k(const rc_model *m, int K, const float *h0, int64_t pos, f
                 for (int j = 0; j < K; j++) {
                     const float *fg = tk[j].fg, *fu = tk[j].fu;
                     float *fa = tk[j].fa;
-                    for (int i = 0; i < fs; i++) fa[i] = siluf(fg[i]) * fu[i];
+                    for (int i = 0; i < fs; i++) fa[i] = glu_lim(fg[i], fu[i], ly->lim_sh);
                     rin[j] = fa; yv[j] = tk[j].ao;
                 }
                 rc = gemv_k1(ly->tsd, ly->sd, E, K, yv, fs, rin, qv, qv2);
@@ -6042,7 +6081,7 @@ static void bh_clear(void) {
  * a buffer of its own (from the cache if it is there, else from the file),
  * so a long prompt does not push the cache around. */
 static double g_bfetch = 0.0;
-static int bx_run(const rc_model *m, const rc_layer *ly, const float *X, int T, int K,
+static int bx_run_(const rc_model *m, const rc_layer *ly, const float *X, int T, int K,
                   const int32_t *ex, const float *wt, float *Yo, uint8_t **ar, int64_t *ar_cap) {
     const int E = m->n_embd, ne = m->n_expert;
     if (!ly->xc) {
@@ -6122,6 +6161,14 @@ static int bx_run(const rc_model *m, const rc_layer *ly, const float *X, int T, 
     return rc;
 }
 
+static int bx_run(const rc_model *m, const rc_layer *ly, const float *X, int T, int K,
+                  const int32_t *ex, const float *wt, float *Yo, uint8_t **ar, int64_t *ar_cap) {
+    g_glu_lim = ly->lim_exp;
+    const int rc = bx_run_(m, ly, X, T, K, ex, wt, Yo, ar, ar_cap);
+    g_glu_lim = 0.0f;
+    return rc;
+}
+
 /* Can rc_prompt_any read prompts for this model? */
 RC_API int rc_prompt_any_ok(const rc_model *m) {
     const int E = m->n_embd;
@@ -6149,8 +6196,8 @@ RC_API void rc_bprof(double *out) { g_bprof[4] = g_bfetch; g_bfetch = 0.0; memcp
 RC_API int rc_prompt_any(const rc_model *m, float *H, int64_t pos, int T, int32_t *used) {
     if (T < 1) return -1;
     if (!rc_prompt_any_ok(m) || g_bl_on) return -9;
-    const int E = m->n_embd, hd = m->hd, nh = m->n_head, nkv = m->n_kv;
-    const int A = nh * hd, KV = nkv * hd, QW = m->q_gate ? 2 * A : A;
+    const int E = m->n_embd, hd = m->hd, nkv = m->n_kv;
+    const int A0 = m->n_head * hd, KV = nkv * hd;
     const int val = m->nv * m->d_state, cd = 2 * m->nk * m->d_state + val;
     const int ne = m->n_expert > 0 ? m->n_expert : 1;
     int K = m->n_used > 64 ? 64 : m->n_used;
@@ -6158,7 +6205,7 @@ RC_API int rc_prompt_any(const rc_model *m, float *H, int64_t pos, int T, int32_
     if (K < 1) K = 1;
     const float rsc = m->resid_scale != 0.0f ? m->resid_scale : 1.0f;
     rc_init();
-    int big = E > A ? E : A;
+    int big = E > A0 ? E : A0;
     if (m->n_ff_max > big) big = m->n_ff_max;
     if (m->n_ff > big) big = m->n_ff;
     if (m->n_ff_sh > big) big = m->n_ff_sh;
@@ -6180,6 +6227,8 @@ RC_API int rc_prompt_any(const rc_model *m, float *H, int64_t pos, int T, int32_
 #define BP(i) do { double n_ = rc_now(); g_bprof[i] += n_ - tp_; tp_ = n_; } while (0)
     for (int L = 0; L < m->n_layer && !rc; L++) {
         const rc_layer *ly = &m->layers[L];
+        const int nh = ly->n_head_l > 0 ? ly->n_head_l : m->n_head;
+        const int A = nh * hd, QW = m->q_gate ? 2 * A : A;
         /* ---- attention, or the delta net */
         #pragma omp parallel for schedule(static) if (T > 8)
         for (int t = 0; t < T; t++)
@@ -6199,6 +6248,7 @@ RC_API int rc_prompt_any(const rc_model *m, float *H, int64_t pos, int T, int32_
             gv[ng++] = (__typeof__(gv[0])){ ly->tq, ly->q, QW };
             gv[ng++] = (__typeof__(gv[0])){ ly->tk, ly->k, KV };
             gv[ng++] = (__typeof__(gv[0])){ ly->tv, ly->v, KV };
+            if (ly->ag) gv[ng++] = (__typeof__(gv[0])){ ly->tag, ly->ag, ly->ag_heads ? nh : A };
             wo = ly->o; to = ly->to; ocols = A; bo = ly->bo;
         }
         for (int i = 0; i < ng && !rc; i++) {

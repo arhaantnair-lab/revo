@@ -205,7 +205,10 @@ def architecture(meta: dict) -> dict:
     g = lambda k, d=0: meta.get(f"{arch}.{k}", d)  # noqa: E731
 
     n_layer = int(g("block_count", 0) or 0)
-    n_head = int(g("attention.head_count", 0) or 0)
+    n_head = g("attention.head_count", 0) or 0
+    if isinstance(n_head, (list, tuple)):       # Step 3.5: one number per layer
+        n_head = max(n_head, default=0)
+    n_head = int(n_head)
     kv_raw = g("attention.head_count_kv", n_head)
     # hybrid models (Qwen3-Next) give a per-layer array: linear-attention layers
     # report 0 KV heads and hold no cache at all.

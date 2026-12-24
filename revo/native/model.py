@@ -73,11 +73,11 @@ class ModelConfig:
     def __init__(self, g: GGUFFile):
         self.arch = g.arch
         self.n_layer = int(g.kv("block_count"))
-        self.n_head = int(g.kv("attention.head_count"))
         # a file may give these two per layer (0 for a layer without that
         # part): the model-wide number is then the largest
         per_layer = lambda v: max([int(x) for x in v] or [0]) \
             if isinstance(v, (list, tuple, np.ndarray)) else int(v or 0)
+        self.n_head = per_layer(g.kv("attention.head_count"))
         self.n_head_kv = per_layer(g.kv("attention.head_count_kv", self.n_head)) or self.n_head
         self.hidden = int(g.kv("embedding_length"))
         self.ffn = per_layer(g.kv("feed_forward_length", 0))

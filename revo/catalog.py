@@ -75,6 +75,15 @@ CATALOG: tuple[Entry, ...] = (
           125.0, "Mistral", "large dense coding model"),
     Entry("mistral-small-4", "unsloth/Mistral-Small-4-119B-2603-GGUF", 119.0,
           6.1, "Mistral", "128 experts, 4 per token"),
+    Entry("step-3.7-flash", "unsloth/Step-3.7-Flash-GGUF", 197.0, 11.0, "Step",
+          "StepFun's agent and coding model; 288 experts, 8 per token; text "
+          "only here"),
+    Entry("step-3.5-flash", "bartowski/stepfun-ai_Step-3.5-Flash-GGUF", 197.0,
+          11.0, "Step", "288 experts, 8 per token"),
+    Entry("step-3.5-flash-121b",
+          "mradermacher/Step-3.5-Flash-REAP-121B-A11B-i1-GGUF", 121.0, 11.0,
+          "Step", "Step 3.5 Flash with 40% of its experts removed by "
+          "Cerebras: smaller, and not the full model"),
     Entry("gemma-3-270m", "unsloth/gemma-3-270m-it-GGUF", 0.27, 0.27, "Gemma",
           "Google's smallest"),
     Entry("gemma-3-4b", "unsloth/gemma-3-4b-it-GGUF", 3.88, 3.88, "Gemma",

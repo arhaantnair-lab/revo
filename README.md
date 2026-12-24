@@ -825,6 +825,29 @@ Not done for it: the part that picks which earlier tokens to look at (the
 window is held to 2,048 tokens, inside which it is not needed), reading a
 prompt a layer at a time, and the GPU.
 
+**Step 3.5 / 3.7 Flash** (StepFun, 197B with 11B active, `step35`) is an
+architecture the engine has too: 288 experts a layer, 8 used, plus a shared
+one; every fourth layer sees the whole text with 64 query heads, the others
+the last 512 tokens with 96; a sigmoid gate on each head; and limits on the
+last layers' activations. The parts every token needs stay in RAM and the
+experts are read from the SSD as they are chosen, so the file may be far
+bigger than the memory. `tests/test_step.py` checks a small model in that
+layout against a float64 reading of StepFun's published code (within 1e-3
+of the largest score), with the experts in memory and on the drive. The
+headers of three published files (3.5, 3.7 and the 121B below) were checked:
+layout, tokenizer and prompt template are accepted. **No real file has been
+run.**
+
+`step-3.5-flash-121b` is Cerebras' cut of 3.5 with 40% of the experts
+removed: the one that fits a 16 GB laptop's drive. It is not the full
+model, and what the cut costs in quality is not measured here.
+`revo pull step-3.5-flash-121b -q iq2_m` is 39.5 GB. Speed, worked out for
+its 45 layers from a 5-layer stand-in with the real layer sizes and the
+formats of the `iq2_s` file (random weights, 9% of the experts held in RAM,
+i5-12450H): 1.2-1.7 tok/s for the first seconds after a rest, about 0.4 once
+the laptop had cut its processor's power, which it did after 2-3 seconds of
+load that day.
+
 **Drafting.** Something cheap guesses the next few tokens and the model
 checks them: it works through the token it chose and the guesses in one
 pass, and the guesses that are what it would have chosen anyway cost no

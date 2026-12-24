@@ -2616,7 +2616,7 @@ def test_can_run_refuses_a_file_with_parts_the_engine_would_skip(tmp_path):
 def test_catalogue_covers_the_requested_families_and_judges_honestly():
     from revo import catalog
     assert set(catalog.families()) == {"gpt-oss", "DeepSeek", "Kimi", "GLM", "Llama",
-                                       "Mistral", "Gemma", "Phi", "Seed"}
+                                       "Mistral", "Gemma", "Phi", "Seed", "Step"}
     assert len({e.alias for e in catalog.CATALOG}) == len(catalog.CATALOG)
     assert len({e.repo for e in catalog.CATALOG}) == len(catalog.CATALOG)
     for alias in ("gpt-oss-20b", "gpt-oss-120b", "deepseek-r1-1.5b",

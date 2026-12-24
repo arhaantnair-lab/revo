@@ -73,7 +73,10 @@ class RcLayer(ctypes.Structure):
                 ("ld", _P), ("lu", _P),
                 ("tld", ctypes.c_int32), ("tlu", ctypes.c_int32),
                 ("eh", _P), ("teh", ctypes.c_int32), ("pad8", ctypes.c_int32),
-                ("enorm", _P), ("hnorm", _P), ("shnorm", _P)]
+                ("enorm", _P), ("hnorm", _P), ("shnorm", _P),
+                ("n_head_l", ctypes.c_int32), ("n_rot_l", ctypes.c_int32),
+                ("ag_heads", ctypes.c_int32), ("pad9", ctypes.c_int32),
+                ("lim_exp", ctypes.c_float), ("lim_sh", ctypes.c_float)]
 
 
 class RcModel(ctypes.Structure):

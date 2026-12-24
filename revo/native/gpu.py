@@ -625,6 +625,7 @@ class GpuDecoder:
                                  "path needs all of it in memory")
         for flag, what in (("mla", "latent attention"), ("hc", "Qwen4's streams"),
                            ("gpt_oss", "gpt-oss"), ("gemma", "Gemma"), ("glimmer", "Muse Glimmer"),
+                           ("step", "Step 3.5"),
                            ("llama4", "Llama 4"), ("nemo", "Mistral 5 Nano"),
                            ("sigmoid_gate", "sigmoid gating"),
                            ("granite", "Granite's scales")):

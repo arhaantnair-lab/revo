@@ -35,7 +35,7 @@ from .tokenizer import Tokenizer
 SUPPORTED_ARCH = ("qwen3", "qwen2", "qwen3moe", "gpt-oss", "llama", "qwen3next",
                   "qwen35", "qwen35moe", "granite", "glm-dsa", "deepseek2",
                   "glm4moe", "seed_oss", "mistral3", "gemma3", "phi3", "muse-glimmer",
-                  "llama4", "mistral4", "qwen4exp", "nemochonk")
+                  "llama4", "mistral4", "qwen4exp", "nemochonk", "step35")
 # latent attention can stretch its position encoding one way only
 _MLA_ROPE = (None, "", "none", "yarn")
 FLOAT_TYPES = (0, 1, 30)             # F32, F16, BF16: multiplied unrounded
@@ -173,10 +173,60 @@ def why_not(g) -> str:
         why = _nemo_why_not(g)
         if why:
             return why
+    if g.arch == "step35":
+        why = _step_why_not(g)
+        if why:
+            return why
     hd = int(g.kv("attention.key_length", 0) or 0) or (
-        int(g.kv("embedding_length", 0) or 0) // max(1, int(g.kv("attention.head_count", 1) or 1)))
+        int(g.kv("embedding_length", 0) or 0) // max(1, int(
+            np.max(g.kv("attention.head_count", 1) or 1))))
     if not g.kv("attention.key_length_mla") and (hd % 32 or hd > 256):
         return f"its attention heads are {hd} wide, a size with no kernel here"
+    return ""
+
+
+def _per_layer(g, key: str, L: int, default=0):
+    """A setting the file gives once, or once per layer."""
+    v = g.kv(key, default)
+    if isinstance(v, (list, tuple, np.ndarray)):
+        return v[L] if L < len(v) else default
+    return default if v is None else v
+
+
+def _step_why_not(g) -> str:
+    """Why a Step 3.5 / 3.7 file cannot be run ("" when it can). Its layers
+    are not alike (two numbers of query heads, a gate per head), so the
+    shapes are held against the settings here and not found out by reading
+    past the end of a matrix."""
+    n = lambda k: int(g.kv(k, 0) or 0)
+    E, hd = n("embedding_length"), n("attention.key_length")
+    if E < 1 or hd < 1 or n("attention.value_length") not in (0, hd):
+        return "its attention heads have keys and values of different widths"
+    if not isinstance(g.kv("attention.sliding_window_pattern"), (list, tuple, np.ndarray)):
+        return "it does not say which of its layers see only a window"
+    kvs = {int(_per_layer(g, "attention.head_count_kv", L))
+           for L in range(n("block_count") - n("nextn_predict_layers"))}
+    if len(kvs) != 1 or 0 in kvs:
+        return "its layers have different numbers of key heads"
+    kv = kvs.pop()
+    for L in range(n("block_count") - n("nextn_predict_layers")):
+        p, nh = f"blk.{L}.", int(_per_layer(g, "attention.head_count", L))
+        if nh < 1 or nh % kv:
+            return f"{p} has {nh} query heads on {kv} key heads"
+        want = {"attn_q": (nh * hd, E), "attn_k": (kv * hd, E), "attn_v": (kv * hd, E),
+                "attn_output": (E, nh * hd), "attn_gate": (nh, E)}
+        for nm, shape in want.items():
+            t = g.tensors.get(p + nm + ".weight")
+            if t is None:
+                return f"the file is missing {p}{nm}.weight"
+            if tuple(int(x) for x in t.shape) != shape:
+                return (f"{p}{nm}.weight has shape {tuple(t.shape)}, not the "
+                        f"{shape} this layout needs")
+        moe = g.has(p + "ffn_gate_inp.weight")
+        if moe != g.has(p + "ffn_gate_shexp.weight"):
+            return f"{p} has experts without a shared one, or the reverse"
+        if not moe and float(_per_layer(g, "swiglu_clamp_exp", L, 0.0) or 0.0):
+            return f"{p} limits a plain feed-forward, which is not built here"
     return ""
 
 
@@ -307,7 +357,8 @@ def can_run(path: str | Path) -> tuple[bool, str]:
 
 
 def _rope_tables(g: GGUFFile, c, n_ctx: int, n_rot: int = 0,
-                 plain_length: bool = False, base: float = 0.0):
+                 plain_length: bool = False, base: float = 0.0,
+                 first_factors: bool = False):
     """cos/sin of every position's rotation, [n_ctx, head_dim/2] each.
 
     Plain RoPE unless the file asks for YaRN (gpt-oss does): then the slow
@@ -324,6 +375,8 @@ def _rope_tables(g: GGUFFile, c, n_ctx: int, n_rot: int = 0,
         t = g.info("rope_freqs.weight")
         ff = np.asarray(dequantize(g.raw("rope_freqs.weight"), t.ggml_type,
                                    t.shape), dtype=np.float64).reshape(-1)
+        if first_factors:             # Step: written for a whole head, half is used
+            ff = ff[:inv.size]
         if ff.size == inv.size:
             inv = inv / ff
     scale = 1.0
@@ -729,7 +782,7 @@ class FastModel:
             parts = (list(_REC_MATS35 if split_ba else _REC_MATS) if recurrent
                      else list(_MLA_MATS) if self.mla
                      else ["attn_q", "attn_k", "attn_v", "attn_output"])
-            if g.arch == "muse-glimmer":
+            if g.arch in ("muse-glimmer", "step35"):
                 parts.append("attn_gate")          # gates what attention puts out
             if not moe_at[L]:
                 parts += ["ffn_gate", "ffn_up", "ffn_down"]
@@ -843,9 +896,13 @@ class FastModel:
         # embedding normed instead of scaled, and its own list of which
         # layers are windowed
         self.glimmer = g.arch == "muse-glimmer"
+        # Step 3.5 / 3.7 Flash (StepFun): every fourth layer sees everything
+        # with fewer heads and rotates half of each; the rest see a window
+        # and rotate all of it, by a base of their own. A gate per head.
+        self.step = g.arch == "step35"
         self.softcap = float(g.kv("final_logit_softcapping", 0) or 0) if self.glimmer else 0.0
         self.swa_pattern = [bool(x) for x in (g.kv("attention.sliding_window_pattern", []) or [])] \
-            if self.glimmer else []
+            if self.glimmer or self.step else []
         if self.glimmer and float(g.kv("rope.freq_base_swa", 0) or 0) not in (0.0, float(c.rope_base)):
             raise Unsupported("this file gives its windowed layers a rotation base of their own")
         # Granite scales four things: the embeddings, each residual branch,
@@ -887,7 +944,7 @@ class FastModel:
             if (self.rec or self.mla) else 0
         # GLM-4 rotates only the first part of each head
         part = int(g.kv("rope.dimension_count", 0) or 0)
-        self.part_rot = (not self.n_rot) and 0 < part < c.head_dim
+        self.part_rot = (not self.n_rot) and 0 < part < c.head_dim and not self.step
         if self.part_rot:
             self.n_rot = part
         self.q_rank = int(g.kv("attention.q_lora_rank", 0) or 0)
@@ -922,7 +979,8 @@ class FastModel:
                    or any(nm.endswith("ffn_gate_shexp") for nm in self._mat)
                    or any(e is not None and e.probs_b is not None for e in self._exp))
         self._any = (self.gpt_oss or self.rec or self.granite or self.mla or special
-                     or self.nemo or self.gemma or self.glimmer or bool(self.temp_beta) or self.llama4
+                     or self.nemo or self.gemma or self.glimmer or self.step
+                     or bool(self.temp_beta) or self.llama4
                      or any(m.dense is not None for m in
                             list(self._mat.values()) + [self.out])
                      or any(e is not None and e.dense for e in self._exp)
@@ -1331,13 +1389,15 @@ class FastModel:
         """The rotation tables of a layer that does not use the model's."""
         if self.glimmer:
             return (self._cos_l, self._sin_l) if self._no_rope(L) else None
+        if self.step:                     # the model's tables are the windowed layers'
+            return None if self._windowed(L) else (self._cos_l, self._sin_l)
         if self._windowed(L) or self._no_rope(L):
             return self._cos_l, self._sin_l
         return None
 
     def _windowed(self, L: int) -> bool:
         """Whether layer L of a Gemma model sees only its window."""
-        if self.glimmer:
+        if self.glimmer or self.step:
             return L < len(self.swa_pattern) and self.swa_pattern[L]
         return self.gemma and L % 6 < 5
 
@@ -1348,6 +1408,12 @@ class FastModel:
         cs = _rope_tables(g, c, self.n_ctx, self.n_rot, self.mla)
         self._cos, self._sin = (np.ascontiguousarray(a) for a in cs)
         self._cos_l = self._sin_l = None
+        if self.step:
+            cs = _rope_tables(g, c, self.n_ctx, base=float(
+                g.kv("rope.freq_base_swa", 0) or 10000.0))
+            self._cos, self._sin = (np.ascontiguousarray(a) for a in cs)
+            cs = _rope_tables(g, c, self.n_ctx, c.head_dim // 2, first_factors=True)
+            self._cos_l, self._sin_l = (np.ascontiguousarray(a) for a in cs)
         if self.gemma:
             cs = _rope_tables(g, c, self.n_ctx, self.n_rot, base=10000.0)
             self._cos_l, self._sin_l = (np.ascontiguousarray(a) for a in cs)
@@ -1647,6 +1713,13 @@ class FastModel:
                 if ag.rows != c.n_head * c.head_dim or ag.cols != c.hidden:
                     raise Unsupported(f"{p}attn_gate has an unexpected shape")
                 ly.tag, ly.ag, ly.post_eps = ag.ctype, ag.cptr, 1e-8
+            if self.step:
+                ag = self._mat[p + "attn_gate"]
+                ly.tag, ly.ag, ly.ag_heads = ag.ctype, ag.cptr, 1
+                ly.n_head_l = int(_per_layer(self.file, "attention.head_count", L))
+                ly.n_rot_l = 0 if self._windowed(L) else c.head_dim // 2
+                ly.lim_exp = float(_per_layer(self.file, "swiglu_clamp_exp", L, 0.0) or 0.0)
+                ly.lim_sh = float(_per_layer(self.file, "swiglu_clamp_shexp", L, 0.0) or 0.0)
             for field in ("post_attn", "post_ffn"):
                 a = self._norm.get(p + field)
                 if a is not None:

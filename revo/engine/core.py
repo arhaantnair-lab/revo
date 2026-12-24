@@ -816,7 +816,15 @@ class CoreEngine(Engine):
             from jinja2.sandbox import ImmutableSandboxedEnvironment
             env: Any = ImmutableSandboxedEnvironment(
                 trim_blocks=True, lstrip_blocks=True)
-            env.policies["json.dumps_kwargs"] = {"ensure_ascii": False}
+
+            # As the templates' authors have it (Hugging Face's): jinja's own
+            # writes < > & ' as \u003c and so on, and refuses the arguments
+            # Step's template passes, which lost it its tool format
+            def tojson(x, ensure_ascii=False, indent=None, separators=None,
+                       sort_keys=False):
+                return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent,
+                                  separators=separators, sort_keys=sort_keys)
+            env.filters["tojson"] = tojson
 
             def raise_exception(msg):
                 raise ValueError(msg)
@@ -851,6 +859,16 @@ class CoreEngine(Engine):
             mm["tool_calls"] = fixed
             out.append(mm)
         return out
+
+    @staticmethod
+    def _encode_prompt(tok, prompt: str) -> list[int]:
+        """The prompt as tokens, with one start token: many templates (Llama,
+        DeepSeek, Step) write it themselves, and the tokenizer adds it too."""
+        ids = tok.encode(prompt)
+        bos = tok.bos_id
+        if tok.add_bos and bos is not None and ids[:2] == [int(bos)] * 2:
+            del ids[0]
+        return ids
 
     def _render(self, messages: list[dict], params: GenParams,
                 tools: Optional[list]) -> str:
@@ -1003,7 +1021,7 @@ class CoreEngine(Engine):
         async with self._lock:
             prompt = self._render(messages, params, tools)
             tok = self.model.tok
-            ids = await asyncio.to_thread(tok.encode, prompt)
+            ids = await asyncio.to_thread(self._encode_prompt, tok, prompt)
             budget = self.model.n_ctx - len(ids) - 1
             if budget <= 0:
                 raise RuntimeError(
@@ -1182,10 +1200,10 @@ class CoreEngine(Engine):
     def _prefix_tokens_now(self, system: str, tools: Optional[list]) -> list[int]:
         params = GenParams(thinking=False)
         tok = self.model.tok
-        a = tok.encode(self._render(
+        a = self._encode_prompt(tok, self._render(
             [{"role": "system", "content": system},
              {"role": "user", "content": "alpha"}], params, tools))
-        b = tok.encode(self._render(
+        b = self._encode_prompt(tok, self._render(
             [{"role": "system", "content": system},
              {"role": "user", "content": "<context>\nzulu"}], params, tools))
         return a[:_common_prefix(a, b)]
