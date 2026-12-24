@@ -136,6 +136,11 @@ def find_draft_model(cfg=None, spec=None) -> tuple[Optional[Path], str]:
         if small is None:
             return None, ""
         if got is None:
+            # about 0.6 GB a billion weights in the file a pull would pick
+            need, free = small.params_b * 0.6 + 0.5, _free_gb()
+            if need > free:
+                return None, (f"no small model drafts for this one here: {small.alias} "
+                              f"would need {need:.1f} GB of RAM and {free:.1f} GB is free")
             return None, (f"`revo pull {small.alias}` adds a small model that "
                           f"drafts for this one")
         need = got.stat().st_size / (1 << 30) + 0.5

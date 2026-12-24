@@ -1483,6 +1483,20 @@ one tool call in a 579-token conversation:
 With a real system prompt and tools the first row is thousands of tokens
 per tool call, which is what "reading the result" for minutes was.
 
+### Between tool calls
+
+While the model writes a tool call (a whole file, say) none of it prints
+until the call is complete, so the status line says what is being written
+and how far it is: `writing write_file src/app.py: 412 tokens, 4.8 tok/s`.
+It used to say "reading the result" for all of that time.
+
+The reply the model gave stays in the cache exactly as it gave it. The
+conversation is written out again before every step, and a call seldom
+comes back token for token (`false` returned as `False`); the cache then
+parted from the prompt inside the reply and the whole reply was read again.
+On the 35B, in a four-step task: 163 tokens re-read after an `edit_file`
+before, 52 (the tool's result) after.
+
 ### Sub-agents
 
 `task` runs a nested agent on its own context and returns only its answer.

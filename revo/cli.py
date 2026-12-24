@@ -523,6 +523,21 @@ async def _drive(agent, text: str, show_reasoning: bool = False) -> str:
                     else:
                         w.update(th["label"])
                     continue
+                tc = p.get("tool_call")
+                if tc:
+                    # the model is writing a call (a whole file, say): none
+                    # of it prints until it is done, so say that and how far
+                    meter.tick()
+                    rate = meter.rate()
+                    about = f" {tc['about']}" if tc.get("about") else ""
+                    w.update(f"writing {tc.get('name') or 'a tool call'}{about}: "
+                             f"{tc['tokens']:,} tokens"
+                             + (f", {rate:.1f} tok/s" if rate else ""))
+                    continue
+                if p.get("read"):
+                    if w.active:
+                        w.update("thinking")
+                    continue
                 # only worth a line when there is real reading to do
                 if (p.get("total", 0) - p.get("cache", 0)) >= 48:
                     w.update(ui.progress_label(p))

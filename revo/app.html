@@ -272,6 +272,8 @@ async function send() {
         } else if (ev.type === "progress") {
           if (ev.thermal) status.textContent = ev.thermal.label;
           else if (ev.total) status.textContent = "reading " + ev.processed + " of " + ev.total + " tokens…";
+          else if (ev.tool_call) status.textContent = "writing " + (ev.tool_call.name || "a tool call") + (ev.tool_call.about ? " " + ev.tool_call.about : "") + ": " + ev.tool_call.tokens + " tokens…";
+          else if (ev.read) status.textContent = "thinking…";
         } else if (ev.type === "tool_call") {
           span = null; think = null;
           const t = document.createElement("div"); t.className = "tool";

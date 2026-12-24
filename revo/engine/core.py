@@ -223,6 +223,15 @@ def tool_schemas(tools: Optional[list]) -> dict:
     return out
 
 
+def _call_so_far(buf: str, tokens: int) -> dict:
+    """What can be said of a tool call while it is still being written."""
+    m = re.search(r"<function=([^>\s]+)", buf) or re.search(r'"name"\s*:\s*"([^"]+)"', buf)
+    p = re.search(r"<parameter=(?:path|file_path|file|command|query)>\s*([^\n<]+)", buf) \
+        or re.search(r'"(?:path|file_path|file|command|query)"\s*:\s*"([^"]+)"', buf)
+    return {"name": m.group(1) if m else "", "about": p.group(1).strip() if p else "",
+            "tokens": tokens, "lines": buf.count("\n")}
+
+
 _FN_CALL = re.compile(r"<function=([^>\s]+)\s*>(.*)", re.S)
 _FN_PARAM = re.compile(
     r"<parameter=([^>\s]+)\s*>(.*?)(?:</parameter>|(?=<parameter=)|</function>|\Z)", re.S)
@@ -302,6 +311,87 @@ def parse_tool_call(raw: str, schemas: Optional[dict] = None) -> Optional[dict]:
     return {"id": "", "name": name, "arguments": args}
 
 
+class _Word(str):
+    """true / false / null in a tool call's arguments. A template that writes
+    a value as text gets the word the model wrote (Python's own would be
+    "False", which the model never wrote: it then read its own call back
+    changed, and the cache parted from the prompt there); one that writes the
+    arguments as JSON gets the value."""
+    value: Any = None
+
+    def __new__(cls, value):
+        s = super().__new__(cls, "null" if value is None else "true" if value else "false")
+        s.value = value
+        return s
+
+    def __bool__(self) -> bool:
+        return bool(self.value)
+
+
+def _json_default(x):
+    if isinstance(x, _Word):
+        return x.value
+    raise TypeError(f"{type(x).__name__} is not JSON")
+
+
+def _json_words(x):
+    """_Word is text to json.dumps, which would quote it: put the values back."""
+    if isinstance(x, _Word):
+        return x.value
+    if isinstance(x, dict):
+        return {k: _json_words(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_json_words(v) for v in x]
+    return x
+
+
+def _same_turn(msg: dict, text: str, calls: list) -> bool:
+    """Is this message the reply the engine itself gave (text and calls)?"""
+    if not isinstance(msg, dict) or msg.get("role") != "assistant":
+        return False
+    content = msg.get("content")
+    if not isinstance(content, str):
+        content = "" if content is None else None
+    if content is None or " ".join(content.split()) != " ".join((text or "").split()):
+        return False
+    theirs = msg.get("tool_calls") or []
+    if len(theirs) != len(calls or []):
+        return False
+
+    def norm(c):
+        fn = c.get("function") or c
+        a = fn.get("arguments")
+        if isinstance(a, str):
+            try:
+                a = json.loads(a)
+            except Exception:
+                pass
+        return fn.get("name"), a
+    return all(norm(a) == norm(b) for a, b in zip(theirs, calls or []))
+
+
+def splice_own_turn(cached: list[int], ids: list[int], prompt_len: int,
+                    stops) -> Optional[list[int]]:
+    """The prompt with the engine's last reply as it was generated.
+
+    `cached` is the last prompt (its first prompt_len tokens) and the reply
+    the model then gave; `ids` is the next prompt, in which that reply has
+    been written out again from the conversation. The two seldom agree to
+    the token (a number, a blank line, a word the template writes its own
+    way), and the cache holds the first. So the first stays: what follows
+    the reply in `ids` is put after `cached`. None when `ids` does not go on
+    from that reply."""
+    if prompt_len <= 0 or len(cached) <= prompt_len or len(ids) <= prompt_len \
+            or cached[:prompt_len] != ids[:prompt_len]:
+        return None
+    if any(t in stops for t in cached[prompt_len:]):
+        return None
+    for j in range(prompt_len, len(ids)):
+        if ids[j] in stops:               # where the reply ends in the new prompt
+            return list(cached) + list(ids[j:])
+    return None
+
+
 def kv_budget_gb(ram_gb: float = 0.0) -> float:
     """How much memory the conversation cache may take on this machine:
     an eighth of the RAM, between 1 and 16 GB. A 64 GB Mac gets 8 GB of
@@ -369,6 +459,7 @@ class CoreEngine(Engine):
         self._template = None
         self._lock = asyncio.Lock()
         self._cached: list[int] = []      # tokens whose state is in the cache
+        self._own: Optional[dict] = None  # the last reply given: see splice_own_turn
         self._load_seconds = 0.0
         self.n_ctx = self.want_ctx
         self.drafter = None               # revo.native.draft: guesses tokens ahead
@@ -822,8 +913,9 @@ class CoreEngine(Engine):
             # Step's template passes, which lost it its tool format
             def tojson(x, ensure_ascii=False, indent=None, separators=None,
                        sort_keys=False):
-                return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent,
-                                  separators=separators, sort_keys=sort_keys)
+                return json.dumps(_json_words(x), ensure_ascii=ensure_ascii,
+                                  indent=indent, separators=separators,
+                                  sort_keys=sort_keys, default=_json_default)
             env.filters["tojson"] = tojson
 
             def raise_exception(msg):
@@ -853,6 +945,10 @@ class CoreEngine(Engine):
                         fn["arguments"] = json.loads(a)
                     except Exception:
                         fn["arguments"] = {"input": a}
+                if isinstance(fn.get("arguments"), dict):
+                    fn["arguments"] = {
+                        k: _Word(v) if v is None or isinstance(v, bool) else v
+                        for k, v in fn["arguments"].items()}
                 fixed.append({"type": "function", "id": tc.get("id", ""),
                               "function": fn})
             mm = dict(m)
@@ -927,7 +1023,7 @@ class CoreEngine(Engine):
             for tc in m.get("tool_calls") or []:
                 fn = tc.get("function") or {}
                 body += ("\n<tool_call>\n" + json.dumps(
-                    {"name": fn.get("name"), "arguments": fn.get("arguments")},
+                    {"name": fn.get("name"), "arguments": _json_words(fn.get("arguments"))},
                     ensure_ascii=False) + "\n</tool_call>")
             parts.append(f"<|im_start|>{role}\n{body}<|im_end|>\n")
         parts.append("<|im_start|>assistant\n")
@@ -1022,6 +1118,12 @@ class CoreEngine(Engine):
             prompt = self._render(messages, params, tools)
             tok = self.model.tok
             ids = await asyncio.to_thread(self._encode_prompt, tok, prompt)
+            own, self._own = self._own, None
+            if own and len(self._cached) == own["end"] and len(messages) > own["n"] \
+                    and _same_turn(messages[own["n"]], own["text"], own["calls"]):
+                kept = splice_own_turn(self._cached, ids, own["prompt_len"], tok.stop_ids())
+                if kept is not None:
+                    ids = kept
             budget = self.model.n_ctx - len(ids) - 1
             if budget <= 0:
                 raise RuntimeError(
@@ -1127,24 +1229,42 @@ class CoreEngine(Engine):
             starts_thinking = prompt.rstrip().endswith("<think>")
             split = (HarmonySplitter() if getattr(self.model, "gpt_oss", False)
                      else StreamSplitter(thinking=starts_thinking, tools=tools))
+            said: list = []
+            n_call = 0
             try:
                 while True:
                     kind, payload = await queue.get()
                     if kind == "progress":
                         yield ChatChunk(progress=dict(payload))
                     elif kind == "read":
-                        continue
+                        yield ChatChunk(progress={"read": True})
                     elif kind == "error":
                         raise payload
                     elif kind == "token":
                         for k, text in split.feed(payload):
                             yield (ChatChunk(reasoning=text) if k == "think"
                                    else ChatChunk(text=text))
+                            said.append((k, text))
+                        if getattr(split, "tool_buf", ""):
+                            # a call is being written and none of it shows:
+                            # a file of 3,000 tokens is ten minutes of that
+                            n_call += 1
+                            yield ChatChunk(progress={"tool_call": _call_so_far(
+                                split.tool_buf, n_call)})
+                        else:
+                            n_call = 0
                     elif kind == "done":
                         for k, text in split.flush():
                             yield (ChatChunk(reasoning=text) if k == "think"
                                    else ChatChunk(text=text))
+                            said.append((k, text))
                         d = dict(payload)
+                        if d["stop_reason"] == "stop" and d["n"] > 0 \
+                                and len(self._cached) == len(ids) + d["n"]:
+                            self._own = {
+                                "n": len(messages), "prompt_len": len(ids),
+                                "end": len(self._cached), "calls": list(split.calls),
+                                "text": "".join(t for k, t in said if k != "think")}
                         secs = max(d["seconds"], 1e-9)
                         new = d["prompt_n"] - d["reused"]
                         reason = d["stop_reason"]
