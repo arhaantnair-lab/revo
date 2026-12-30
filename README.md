@@ -895,8 +895,19 @@ several tokens at a time, saving a conversation to a file, the GPU.
 nothing here has been run on a Mac. What the sizes say:
 
 - Mistral 5 Nano's smallest file (27 GB) fits in 32 GB, so nothing is read
-  from the drive while it runs; a token uses 6.7B weights. Its full-size
-  files (50 GB and up) do not fit, and their experts come from the SSD.
+  from the drive while it runs; a token uses 6.7B weights.
+- **Mistral 5 Nano as released** is the 58 GB file (`revo pull
+  mistral-5-nano -q full`, which is `UD-Q8_K_XL`): the experts in the 4-bit
+  floats they were trained in (MXFP4, 48 GB) and everything else in 16-bit
+  floats (BF16, 10 GB). Nothing in it is rounded further. The 16-bit
+  matrices are multiplied as the file stores them (they used to be expanded
+  to float32, which took 20 GB of memory instead of 10 and read twice as
+  much per token; on a 16384 x 4096 matrix here the 16-bit kernel took
+  4.9 ms against 8.0). That leaves about 18 GB of a 32 GB Mac for experts,
+  38% of them. A token reads 8.3 GB of the 16-bit matrices and 0.9 GB of
+  experts, so 20 tok/s means 166 GB/s of memory read: within what an
+  M1/M2 Max moves (400 GB/s), not what an M2 Pro (200) or a plain M4 (120)
+  does. On top comes reading the experts that are not in a slot.
 - DeepSeek keeps 7 GB in memory, which leaves room for about a fifth of its
   experts. Each token needs 1.8 GB of experts, so its speed is set by how
   often a token's experts are already in a slot, which only the real

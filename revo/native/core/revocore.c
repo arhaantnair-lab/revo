@@ -1679,6 +1679,86 @@ static float dotf(const float *a, const float *b, int n);
  * compare this engine with a reference to five decimal places. */
 static inline int elems_any(int type) { return type < 0 ? 1 : rc_block_elems(type); }
 
+/* 16-bit floats, multiplied as they are stored: type -2 is BF16 (the top
+ * half of a float32), -3 the IEEE half. Nothing is rounded, and a matrix
+ * takes half the memory, and half the reading, of its float32 copy. */
+static inline float f16_one(int type, const uint8_t *p) {
+    if (type == -3) {
+#if defined(__aarch64__)
+        __fp16 h;
+        memcpy(&h, p, 2);
+        return (float)h;
+#else
+        return h2f(p);
+#endif
+    }
+    uint16_t h;
+    memcpy(&h, p, 2);
+    const uint32_t u = (uint32_t)h << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+static float dot16_plain(int type, const uint8_t *w, const float *x, int n) {
+    float a[16] = {0};
+    int j = 0;
+    if (type == -2) {
+        for (; j + 16 <= n; j += 16)
+            for (int k = 0; k < 16; k++) {
+                uint16_t h;
+                memcpy(&h, w + 2 * (size_t)(j + k), 2);
+                const uint32_t u = (uint32_t)h << 16;
+                float f;
+                memcpy(&f, &u, 4);
+                a[k] += f * x[j + k];
+            }
+    } else {
+        for (; j + 16 <= n; j += 16)
+            for (int k = 0; k < 16; k++)
+                a[k] += f16_one(type, w + 2 * (size_t)(j + k)) * x[j + k];
+    }
+    float s = 0.0f;
+    for (int k = 0; k < 16; k++) s += a[k];
+    for (; j < n; j++) s += f16_one(type, w + 2 * (size_t)j) * x[j];
+    return s;
+}
+#ifdef RC_AVX2
+static inline __m256 ld16(int type, const uint8_t *p) {
+    const __m128i h = _mm_loadu_si128((const __m128i *)p);
+    if (type == -3) return _mm256_cvtph_ps(h);
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
+}
+static float v_dot16(int type, const uint8_t *w, const float *x, int n) {
+    __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+    int j = 0;
+    for (; j + 32 <= n; j += 32) {
+        const uint8_t *p = w + 2 * (size_t)j;
+        a0 = _mm256_fmadd_ps(ld16(type, p),      _mm256_loadu_ps(x + j),      a0);
+        a1 = _mm256_fmadd_ps(ld16(type, p + 16), _mm256_loadu_ps(x + j + 8),  a1);
+        a2 = _mm256_fmadd_ps(ld16(type, p + 32), _mm256_loadu_ps(x + j + 16), a2);
+        a3 = _mm256_fmadd_ps(ld16(type, p + 48), _mm256_loadu_ps(x + j + 24), a3);
+    }
+    for (; j + 8 <= n; j += 8)
+        a0 = _mm256_fmadd_ps(ld16(type, w + 2 * (size_t)j), _mm256_loadu_ps(x + j), a0);
+    float t[8];
+    _mm256_storeu_ps(t, _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+    float s = t[0] + t[1] + t[2] + t[3] + t[4] + t[5] + t[6] + t[7];
+    for (; j < n; j++) s += f16_one(type, w + 2 * (size_t)j) * x[j];
+    return s;
+}
+#endif
+static inline float dot16(int type, const uint8_t *w, const float *x, int n) {
+#ifdef RC_AVX2
+    if (SK_ON(SK_DOTF)) return v_dot16(type, w, x, n);
+#endif
+    return dot16_plain(type, w, x, n);
+}
+/* for the tests: the kernel and its plain form, on one row */
+RC_API float rc_dot16(int type, const uint8_t *w, const float *x, int n, int plain) {
+    rc_init();
+    return plain ? dot16_plain(type, w, x, n) : dot16(type, w, x, n);
+}
+
 static int qvec_alloc(qvec *v, int64_t n) {
     v->q = (int8_t *)_mm_malloc((size_t)n + 64, 32);
     v->s = (float *)malloc(sizeof(float) * (size_t)(n / 32 + 8));
@@ -1697,6 +1777,7 @@ static int quantize_for(int type, const float *x, int64_t n, qvec *v) {
 }
 
 static inline float row_dot_any(int type, const uint8_t *row, int64_t n, const qvec *v) {
+    if (type < -1) return dot16(type, row, v->x, (int)n);
     if (type < 0) return dotf((const float *)row, v->x, (int)n);
     const int bsz = rc_block_bytes(type);
     if (rc_block_elems(type) == 32) return row_dot32(type, row, n / 32, bsz, v->q, v->s);
@@ -1704,6 +1785,7 @@ static inline float row_dot_any(int type, const uint8_t *row, int64_t n, const q
 }
 
 static inline int64_t row_bytes_any(int type, int64_t cols) {
+    if (type < -1) return cols * 2;
     if (type < 0) return cols * (int64_t)sizeof(float);
     return cols / rc_block_elems(type) * rc_block_bytes(type);
 }
@@ -3982,7 +4064,7 @@ static void mf_run(void *p, int64_t lo, int64_t hi) {
 /* y = W x where W is in a quantised format, or float32 when type < 0 */
 static int mat_mul(int type, const uint8_t *w, int64_t rows, int64_t cols,
                    const float *x, float *y, qvec *qv) {
-    if (type >= 0) return gemv_any(type, w, rows, cols, x, NULL, y, qv);
+    if (type >= 0 || type < -1) return gemv_any(type, w, rows, cols, x, NULL, y, qv);
     mf_ctx c = { (const float *)w, x, y, cols };
     rc_pfor(rows, rows * cols > 60000 ? pf_chunk(rows) : rows, mf_run, &c);
     return 0;
@@ -4036,8 +4118,7 @@ static int mla_mid(const rc_model *m, const rc_layer *ly, int64_t pos,
     for (int i = 0; i < nh && !rc; i++) {
         float *qh = q + (size_t)i * hk, *Qh = Q + (size_t)i * D;
         rc = mat_mul(ly->tkb, ly->kb + (size_t)i * KR *
-                     (ly->tkb < 0 ? sizeof(float) * (size_t)nope
-                                  : (size_t)row_bytes_any(ly->tkb, nope)),
+                     (size_t)row_bytes_any(ly->tkb, nope),
                      KR, nope, qh, Qh, qv);
         memcpy(Qh + KR, qh + nope, sizeof(float) * (size_t)nrot);
         rope1(Qh + KR, nrot, c, s, m->rope_pairs);
@@ -4070,8 +4151,7 @@ static int mla_mid(const rc_model *m, const rc_layer *ly, int64_t pos,
     }
     for (int i = 0; i < nh && !rc; i++)
         rc = mat_mul(ly->tvb, ly->vb + (size_t)i * hv *
-                     (ly->tvb < 0 ? sizeof(float) * (size_t)KR
-                                  : (size_t)row_bytes_any(ly->tvb, KR)),
+                     (size_t)row_bytes_any(ly->tvb, KR),
                      hv, KR, mix + (size_t)i * KR, att + (size_t)i * hv, qv);
     return rc;
 }

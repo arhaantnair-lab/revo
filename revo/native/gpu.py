@@ -702,6 +702,8 @@ class GpuDecoder:
         return kind, buf, nb
 
     def _mat(self, m):
+        if getattr(m, "half", 0):          # 16-bit floats: sent as float32
+            return self._weights(-1, 0, m.as_float(), m.rows, m.cols)
         return self._weights(m.ctype, 0 if m.dense is not None else m.ptr, m.dense,
                              m.rows, m.cols)
 

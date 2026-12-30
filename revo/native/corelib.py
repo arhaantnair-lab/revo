@@ -398,6 +398,7 @@ def load() -> Optional[ctypes.CDLL]:
                                   i32, f32, vp]
     lib.rc_ds_experts.restype = i32
     lib.rc_xc_want.argtypes = [vp, vp, i32]; lib.rc_xc_want.restype = i32
+    lib.rc_dot16.argtypes = [i32, vp, vp, i32, i32]; lib.rc_dot16.restype = f32
     lib.rc_ds_attn.argtypes = [vp, vp, i32, i32, i32, f32, vp, vp]; lib.rc_ds_attn.restype = i32
     lib.rc_simd_report.argtypes = [ctypes.c_char_p, i32]; lib.rc_simd_report.restype = i32
     lib.rc_simd_enable.argtypes = [i32]; lib.rc_simd_enable.restype = None

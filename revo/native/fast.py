@@ -40,6 +40,7 @@ SUPPORTED_ARCH = ("qwen3", "qwen2", "qwen3moe", "gpt-oss", "llama", "qwen3next",
 # latent attention can stretch its position encoding one way only
 _MLA_ROPE = (None, "", "none", "yarn")
 FLOAT_TYPES = (0, 1, 30)             # F32, F16, BF16: multiplied unrounded
+HALF_TYPES = {30: -2, 1: -3}         # BF16, F16: what the core is told
 # families whose "post_attention_norm" really comes after attention; in the
 # others that name is the norm before the feed-forward
 _POST_NORM = ("gemma3", "muse-glimmer")
@@ -445,7 +446,15 @@ class _Mat:
         self.dense: Optional[np.ndarray] = None
         self.resident = 0
         self.elems = 32 if t.ggml_type in corelib.BLOCK32_TYPES else 256
-        if t.ggml_type in corelib.ALL_TYPES and self.cols % self.elems == 0:
+        # 16-bit floats are multiplied as the file stores them: expanding a
+        # full-precision model's matrices to float32 would double them in RAM
+        self.half = (HALF_TYPES.get(t.ggml_type, 0)
+                     if os.environ.get("REVO_HALF", "1") != "0" else 0)
+        if self.half:
+            self.raw = g.raw(name)
+            self.ptr = self.raw.ctypes.data
+            self.row_bytes, self.elems = self.cols * 2, 32
+        elif t.ggml_type in corelib.ALL_TYPES and self.cols % self.elems == 0:
             self.raw = g.raw(name)                 # view on the mapping
             self.ptr = self.raw.ctypes.data
             self.row_bytes = (self.cols // self.elems) * lib.rc_block_bytes(self.type)
@@ -459,7 +468,13 @@ class _Mat:
     @property
     def ctype(self) -> int:
         """The type the core is told: -1 for plain float32."""
-        return -1 if self.dense is not None else self.type
+        return -1 if self.dense is not None else (self.half or self.type)
+
+    def as_float(self) -> np.ndarray:
+        """The whole matrix as float32 (a copy when it is stored in 16 bits)."""
+        if self.dense is not None:
+            return self.dense
+        return self.rows_as_float(np.arange(self.rows))
 
     @property
     def cptr(self) -> int:
@@ -475,6 +490,9 @@ class _Mat:
             m.dense = np.ascontiguousarray(self.dense[start:start + n])
         else:
             m.ptr = self.ptr + start * self.row_bytes
+            if self.half:
+                m.raw = self.raw.reshape(-1)[start * self.row_bytes:
+                                             (start + n) * self.row_bytes]
         return m
 
     def mul(self, x: np.ndarray) -> np.ndarray:
@@ -485,7 +503,7 @@ class _Mat:
         y = np.empty((x.shape[0], self.rows), dtype=np.float32)
         if self.elems == 32:
             for i in range(x.shape[0]):
-                rc = self.lib.rc_gemv_any(self.type, self.ptr, self.rows,
+                rc = self.lib.rc_gemv_any(self.ctype, self.ptr, self.rows,
                                           self.cols, x[i].ctypes.data, None,
                                           y[i].ctypes.data)
                 if rc != 0:
@@ -501,6 +519,12 @@ class _Mat:
         """Selected rows expanded to float32 (the embedding lookup)."""
         if self.dense is not None:
             return self.dense[ids].astype(np.float32)
+        if self.half:
+            h = np.frombuffer(self.raw, dtype=np.uint16,
+                              count=self.rows * self.cols).reshape(self.rows, self.cols)[ids]
+            if self.half == -3:
+                return h.view(np.float16).astype(np.float32)
+            return (h.astype(np.uint32) << 16).view(np.float32)
         out = np.empty((len(ids), self.cols), dtype=np.float32)
         nb = self.cols // self.elems
         for i, tid in enumerate(ids):

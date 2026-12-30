@@ -1424,7 +1424,7 @@ def cmd_setup(cfg: Config, args) -> int:
 # ---------------------------------------------------------------------------
 _REVO_ARCH = ("qwen3", "qwen2", "qwen3moe", "gpt-oss", "llama")
 _REVO_FAMILY = ("qwen3", "qwen2", "qwen2.5", "qwen3.5", "glm5", "qwen4")
-_REVO_QUANT = re.compile(r"(q2_k|q3_k|q4_0|iq4_nl|iq2_xxs|iq1_s|iq1_m|q4_k|q5_k|q6_k|q8_0|iq2_xs|iq2_s|iq2_m|iq3_xxs|iq3_xs|iq3_s|iq3_m|iq4_xs)")
+_REVO_QUANT = re.compile(r"(f32|f16|q8_k|q2_k|q3_k|q4_0|iq4_nl|iq2_xxs|iq1_s|iq1_m|q4_k|q5_k|q6_k|q8_0|iq2_xs|iq2_s|iq2_m|iq3_xxs|iq3_xs|iq3_s|iq3_m|iq4_xs)")
 
 
 def engine_for(spec, quant: str, path=None) -> str:
@@ -1867,6 +1867,11 @@ def cmd_pull(cfg: Config, args) -> int:
         return 1
     budget = hw.budget_mb() / 1024
     free = hw.disk_free_gb
+    if args.quant and args.quant.lower() in ("full", "max", "uncompressed"):
+        # the model as it was released: the largest file that is served
+        args.quant = max((f for f in files if f.quant not in hub.SERVING_EXCLUDED),
+                         key=lambda f: f.size, default=None)
+        args.quant = args.quant.quant if args.quant else "full"
     if args.quant:
         gguf = hub.best_fit(files, 1e9, want=args.quant)
         if not gguf:

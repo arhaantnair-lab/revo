@@ -61,7 +61,7 @@ def _packed_blocks(rng, typ, shape, spread):
             out.astype(np.float64).reshape(shape))
 
 
-def _build(tmp_path, rng, quantised=False, leave_out="", packed=None):
+def _build(tmp_path, rng, quantised=False, leave_out="", packed=None, half=0):
     """Write the model. quantised: the expert stacks in a packed format, so
     that they can be read from the drive. packed: (up, down), the formats
     with 256 weights to a block to store the expert stacks in, as random
@@ -95,6 +95,15 @@ def _build(tmp_path, rng, quantised=False, leave_out="", packed=None):
             q = gguf.quants.quantize(a, Q8)
             W[n] = gguf.quants.dequantize(q, Q8).astype(np.float64).reshape(shape)
             w.tensors.append((n, q, True))
+        elif half and len(shape) == 2 and shape[-1] >= 16 and "hc_" not in n:
+            # a full-precision file: 16-bit floats (30 is BF16, 1 is F16)
+            if half == 30:
+                h = ((a.view(np.uint32) + 0x8000) >> 16).astype(np.uint16)
+                W[n] = (h.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+            else:
+                h = a.astype(np.float16)
+                W[n] = h.astype(np.float64)
+            w.tensors.append((n, h.view(np.uint8).reshape(shape[0], -1), half))
         else:
             W[n] = a.astype(np.float64)
             w.raw_mat(n, a)
@@ -297,6 +306,51 @@ def test_nemochonk_layout_matches_float64(tmp_path):
         assert np.abs(m.forward([tokens[0]])[0] - more).max() < 1e-5 * np.abs(more).max()
     finally:
         m.close()
+
+
+@pytest.mark.parametrize("half", [30, 1])
+def test_16_bit_matrices_are_multiplied_as_stored(tmp_path, monkeypatch, half):
+    """The full-precision file keeps its matrices in 16-bit floats. They are
+    used from the file as they are, not expanded to float32 in memory, and
+    give the scores of the float64 reference and of the expanded copy."""
+    from revo.native import fast
+    rng = np.random.default_rng(29)
+    path, W = _build(tmp_path, rng, half=half)
+    tokens = [int(x) for x in rng.integers(0, V, 16)]
+    want = _reference(W, tokens)
+
+    def run():
+        m = fast.FastModel(path, n_ctx=64, n_threads=2, device="cpu")
+        try:
+            mats = list(m._mat.values()) + [m.out]
+            return np.stack([m.forward([t])[0] for t in tokens]).astype(np.float64), mats
+        finally:
+            m.close()
+    got, mats = run()
+    stored = [x for x in mats if x.half]
+    assert len(stored) > 10 and all(x.dense is None and x.resident == 0 for x in stored)
+    assert stored[0].ctype == (-2 if half == 30 else -3)
+    assert _worst(got, want) < 1e-3
+    assert (got.argmax(1) == want.argmax(1)).all()
+    monkeypatch.setenv("REVO_HALF", "0")             # expanded to float32, as before
+    old, mats = run()
+    assert not any(x.half for x in mats)
+    assert _worst(got, old) < 1e-4
+    # the kernel and its plain form, on widths that are not whole steps
+    lib = corelib.load()
+    for n in (1, 7, 8, 31, 32, 33, 100, 768):
+        a = (rng.standard_normal(n) * 0.3).astype(np.float32)
+        x = rng.standard_normal(n).astype(np.float32)
+        if half == 30:
+            hw = (a.view(np.uint32) >> 16).astype(np.uint16)
+            back = (hw.astype(np.uint32) << 16).view(np.float32)
+        else:
+            hw = a.astype(np.float16)
+            back = hw.astype(np.float32)
+        ref = float(back.astype(np.float64) @ x.astype(np.float64))
+        for plain in (0, 1):
+            y = lib.rc_dot16(-2 if half == 30 else -3, hw.ctypes.data, x.ctypes.data, n, plain)
+            assert abs(y - ref) < 1e-5 * (1 + abs(ref)) * 10, (n, plain)
 
 
 def test_each_feature_matters():

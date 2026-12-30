@@ -1127,9 +1127,17 @@ def plan(hw: HW, model: str = "", quant: str = "", ctx: int = 0,
                          for q, sz, g in cands) if c]
     if not evals:
         q, sz, g = cands[0]
-        chosen = _Cand(0.0, q, sz, g, 4096, "q8_0", "q8_0",
-                       _place(hw, spec, sz, 0.3, ram_budget_gb), 0.0, 0.6)
-        warnings.append(f"{spec.alias} does not fit this machine at any published quant")
+        pl0 = _place(hw, spec, sz, 0.3, ram_budget_gb)
+        # a model of experts still runs: the ones a token picks are read from
+        # the drive. The figure counts every one of them as a read, so it is
+        # the floor; experts used again from memory make it faster.
+        tps0, eff0 = _predict_tps(hw, spec, pl0, q) if spec.is_moe else (0.0, 0.6)
+        chosen = _Cand(0.0, q, sz, g, 4096, "q8_0", "q8_0", pl0, tps0, eff0)
+        warnings.append(
+            f"{spec.alias} is larger than this machine's memory at "
+            f"{quant or 'every published size'}: its experts are read from the drive as tokens pick them, and the "
+            "speed shown counts none of them as already in memory" if spec.is_moe else
+            f"{spec.alias} does not fit this machine at any published quant")
     else:
         evals.sort(key=lambda c: -c.score)
         chosen = evals[0]
