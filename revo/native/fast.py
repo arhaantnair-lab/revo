@@ -35,7 +35,8 @@ from .tokenizer import Tokenizer
 SUPPORTED_ARCH = ("qwen3", "qwen2", "qwen3moe", "gpt-oss", "llama", "qwen3next",
                   "qwen35", "qwen35moe", "granite", "glm-dsa", "deepseek2",
                   "glm4moe", "seed_oss", "mistral3", "gemma3", "phi3", "muse-glimmer",
-                  "llama4", "mistral4", "qwen4exp", "nemochonk", "step35")
+                  "llama4", "mistral4", "qwen4exp", "nemochonk", "step35",
+                  "deepseek41")
 # latent attention can stretch its position encoding one way only
 _MLA_ROPE = (None, "", "none", "yarn")
 FLOAT_TYPES = (0, 1, 30)             # F32, F16, BF16: multiplied unrounded
@@ -125,6 +126,9 @@ def why_not(g) -> str:
         return (f"architecture {g.arch!r} is not implemented by "
                        f"revo's engine yet (it runs "
                        f"{', '.join(SUPPORTED_ARCH)})")
+    if g.arch == "deepseek41":
+        from . import ds41
+        return ds41.why_not(g)
     n_layer = int(g.kv("block_count", 0) or 0) - \
         int(g.kv("nextn_predict_layers", 0) or 0)
     if g.kv("attention.key_length_mla") and \
@@ -650,6 +654,19 @@ def _read_in(parts, stop, advise=None, step: int = 64 << 20) -> int:
     return asked
 
 
+def load_model(path, **kw):
+    """Open a model with the class that runs its architecture."""
+    g = GGUFFile(path)
+    try:
+        arch = g.arch
+    finally:
+        g.close()
+    if arch == "deepseek41":
+        from .ds41 import Ds41Model
+        return Ds41Model(path, **kw)
+    return FastModel(path, **kw)
+
+
 class FastModel:
     """A loaded model with a 16-bit KV cache, driven by the compiled core."""
 
@@ -667,6 +684,8 @@ class FastModel:
         g = self.file
         if g.arch not in SUPPORTED_ARCH:
             raise Unsupported(f"architecture {g.arch!r} is not implemented")
+        if g.arch == "deepseek41":
+            raise Unsupported("DeepSeek V4.1 is opened with fast.load_model")
         self.cfg = c = ModelConfig(g)
         if not getattr(c, "mla", False) and (c.head_dim % 32 or c.head_dim > 256):
             raise Unsupported(f"head_dim {c.head_dim} has no attention kernel")

@@ -1877,10 +1877,12 @@ static inline float relu_sq(float u, float lim) {
 /* silu(g) * u, each half limited first where the layer says so. Set around
  * one layer's experts, by the thread that then runs them on the pool. */
 static float g_glu_lim = 0.0f;
+static int g_glu_pre = 0;           /* DeepSeek V4.1: the gate is limited before silu */
 static inline float glu_lim(float g, float u, float lim) {
+    if (g_glu_pre && lim > 0.0f && g > lim) g = lim;
     float a = siluf(g);
     if (lim > 0.0f) {
-        if (a > lim) a = lim;
+        if (!g_glu_pre && a > lim) a = lim;
         u = u > lim ? lim : (u < -lim ? -lim : u);
     }
     return a * u;
@@ -6357,3 +6359,193 @@ RC_API int rc_prompt_any(const rc_model *m, float *H, int64_t pos, int T, int32_
 }
 
 #include "selfcheck.h"
+
+/* ------------------------------------------------- DeepSeek V4.1 pieces */
+
+/* The model is run a layer at a time from Python (revo/native/ds41.py),
+ * which calls the matrix kernels above; these are the parts in between that
+ * are too slow there.
+ *
+ * What V4.1 keeps between tokens is rounded as it was in training: to
+ * 8-bit floats (4 exponent bits, 3 of mantissa, at most 448) or 4-bit floats
+ * (0, 0.5, 1, 1.5, 2, 3, 4, 6), a group of values sharing one scale. */
+static inline float ds_e4m3(float v) {
+    float a = fabsf(v);
+    if (a > 448.0f) a = 448.0f;
+    if (a < 0.015625f) a = nearbyintf(a * 512.0f) * (1.0f / 512.0f);
+    else {
+        int e;
+        (void)frexpf(a, &e);                       /* a in [2^(e-1), 2^e) */
+        const float step = ldexpf(1.0f, e - 4);
+        a = nearbyintf(a / step) * step;
+    }
+    return v < 0 ? -a : a;
+}
+static inline float ds_fp4(float v) {
+    float a = fabsf(v);
+    if (a > 6.0f) a = 6.0f;
+    if (a < 2.0f) a = nearbyintf(a * 2.0f) * 0.5f;
+    else if (a < 4.0f) a = nearbyintf(a);
+    else a = nearbyintf(a * 0.5f) * 2.0f;
+    return v < 0 ? -a : a;
+}
+static inline float ds_pow2_up(float v) {          /* the power of two >= v */
+    int e;
+    const float m = frexpf(v, &e);
+    return ldexpf(1.0f, m > 0.5f ? e : e - 1);
+}
+/* bits 8: 8-bit floats, scale a power of two. bits 4: 4-bit floats, scale a
+ * power of two, or (scale8) itself an 8-bit float. In place. */
+RC_API int rc_ds_round(float *x, int64_t n, int group, int bits, int scale8) {
+    if (group < 1 || n % group || (bits != 8 && bits != 4)) return -1;
+    for (int64_t g = 0; g < n; g += group) {
+        float amax = 0.0f, s;
+        for (int i = 0; i < group; i++) { const float a = fabsf(x[g + i]); if (a > amax) amax = a; }
+        if (bits == 8) {
+            if (amax < 1e-4f) amax = 1e-4f;
+            s = ds_pow2_up(amax * (1.0f / 448.0f));
+            for (int i = 0; i < group; i++) x[g + i] = ds_e4m3(x[g + i] / s) * s;
+        } else {
+            if (scale8) {
+                if (amax < 6.0f / 512.0f) amax = 6.0f / 512.0f;
+                s = ds_e4m3(amax / 6.0f);
+            } else {
+                if (amax < 6.0f * 1.17549435e-38f) amax = 6.0f * 1.17549435e-38f;
+                s = ds_pow2_up(amax * (1.0f / 6.0f));
+            }
+            for (int i = 0; i < group; i++) x[g + i] = ds_fp4(x[g + i] / s) * s;
+        }
+    }
+    return 0;
+}
+
+/* How the hc streams are read and written around one sublayer: from the
+ * streams themselves (h: [hc, E]) through a small matrix fn [(2+hc)*hc,
+ * hc*E], then
+ *   pre[j]  = sigmoid(.) + eps           weights that make the sublayer's input
+ *   post[j] = 2 sigmoid(.)               how much of its output each stream takes
+ *   comb    = a matrix made doubly stochastic by `iters` rounds of scaling
+ *             rows and columns; stream j becomes sum_i comb[i][j] stream i  */
+typedef struct { const float *fn, *h; int64_t n; float *out; } dsmix_ctx;
+static void dsmix_run(void *p, int64_t lo, int64_t hi) {
+    dsmix_ctx *c = (dsmix_ctx *)p;
+    for (int64_t r = lo; r < hi; r++) c->out[r] = dotf(c->fn + r * c->n, c->h, (int)c->n);
+}
+RC_API int rc_ds_mix(const float *fn, const float *h, int hc, int E, const float *scale,
+                     const float *base, int iters, float eps, float norm_eps,
+                     float *pre, float *post, float *comb) {
+    if (hc < 1 || hc > 8) return -1;
+    rc_init();
+    const int64_t n = (int64_t)hc * E;
+    const int nm = (2 + hc) * hc;
+    float mix[80];
+    double ss = 0.0;
+    for (int64_t i = 0; i < n; i++) ss += (double)h[i] * h[i];
+    const float r = (float)(1.0 / sqrt(ss / (double)n + (double)norm_eps));
+    dsmix_ctx c = { fn, h, n, mix };
+    rc_pfor(nm, 4, dsmix_run, &c);
+    for (int i = 0; i < nm; i++) mix[i] *= r;
+    for (int j = 0; j < hc; j++) {
+        pre[j] = 1.0f / (1.0f + expf(-(mix[j] * scale[0] + base[j]))) + eps;
+        post[j] = 2.0f / (1.0f + expf(-(mix[hc + j] * scale[1] + base[hc + j])));
+    }
+    for (int j = 0; j < hc; j++) {
+        float mx = -1e30f, sum = 0.0f;
+        for (int k = 0; k < hc; k++) {
+            comb[j * hc + k] = mix[2 * hc + j * hc + k] * scale[2] + base[2 * hc + j * hc + k];
+            if (comb[j * hc + k] > mx) mx = comb[j * hc + k];
+        }
+        for (int k = 0; k < hc; k++) { comb[j * hc + k] = expf(comb[j * hc + k] - mx); sum += comb[j * hc + k]; }
+        for (int k = 0; k < hc; k++) comb[j * hc + k] = comb[j * hc + k] / sum + eps;
+    }
+    for (int it = 0; it < iters; it++) {
+        if (it > 0)
+            for (int j = 0; j < hc; j++) {
+                float sum = 0.0f;
+                for (int k = 0; k < hc; k++) sum += comb[j * hc + k];
+                for (int k = 0; k < hc; k++) comb[j * hc + k] /= sum + eps;
+            }
+        for (int k = 0; k < hc; k++) {
+            float sum = 0.0f;
+            for (int j = 0; j < hc; j++) sum += comb[j * hc + k];
+            for (int j = 0; j < hc; j++) comb[j * hc + k] /= sum + eps;
+        }
+    }
+    return 0;
+}
+
+/* One token's routed experts, from memory or (xcp) from the drive's cache:
+ *   out = sum_j wt[j] * down_e(silu(min(gate_e x, lim)) * clamp(up_e x, lim))
+ * lim 0: no limits. */
+RC_API int rc_ds_experts(int tg, const uint8_t *wg, int tu, const uint8_t *wu,
+                         int td, const uint8_t *wd, void *xcp, int n_expert,
+                         int64_t n_ff, int64_t n_embd, const float *x,
+                         const int32_t *ex, const float *wt, int k, float lim, float *out) {
+    int32_t sx[64];
+    const int32_t *eex = ex;
+    int rc = 0;
+    if (k < 1 || k > 64) return -1;
+    rc_init();
+    if (xcp) {
+        rc_xc *xc = (rc_xc *)xcp;
+        rc = xc_get(xc, ex, k, sx);
+        if (rc) return rc;
+        wg = xc->arena[0]; wu = xc->arena[1]; wd = xc->arena[2];
+        eex = sx; n_expert = xc->slots;
+        g_pf_skip = 1;
+    }
+    g_glu_lim = lim; g_glu_pre = 1;
+    if (rc_block_elems(tg) == 256 && rc_block_elems(tu) == 256 && rc_block_elems(td) == 256 &&
+        n_embd % 256 == 0 && n_ff % 256 == 0) {
+        g_moe_ids = xcp ? ex : NULL;
+        rc = rc_moe(tg, wg, tu, wu, td, wd, n_expert, n_ff, n_embd, x, 1, eex, wt, k, out);
+        g_moe_ids = NULL;
+    } else
+        rc = moe_any_per(tg, wg, tu, wu, td, wd, NULL, NULL, NULL, n_expert, n_ff, n_embd,
+                         x, 1, eex, wt, k, 0, out, n_ff);
+    g_glu_lim = 0.0f; g_glu_pre = 0;
+    g_pf_skip = 0;
+    return rc;
+}
+
+/* Start reading these experts if they are not held; returns at once. */
+RC_API int rc_xc_want(void *p, const int32_t *ex, int k) {
+    return p ? xc_read_ahead((rc_xc *)p, ex, k, 0) : 0;
+}
+
+/* V4.1's attention: every head looks at the same n keys, and a key is also
+ * the value. out[h] = sum_t p[h][t] K[t], p the softmax of q[h].K[t]*scale
+ * with one more term, exp(sink[h]), in the sum that gets nothing. */
+typedef struct { const float *q, *K, *sinks; float *out; int n, hd; float scale; } dsat_ctx;
+static void dsat_run(void *p, int64_t lo, int64_t hi) {
+    dsat_ctx *c = (dsat_ctx *)p;
+    const int n = c->n, hd = c->hd;
+    float *s = (float *)malloc(sizeof(float) * (size_t)(n > 0 ? n : 1));
+    if (!s) return;
+    for (int64_t h = lo; h < hi; h++) {
+        const float *q = c->q + (size_t)h * hd;
+        float *o = c->out + (size_t)h * hd;
+        float mx = -1e30f;
+        for (int t = 0; t < n; t++) {
+            s[t] = dotf(q, c->K + (size_t)t * hd, hd) * c->scale;
+            if (s[t] > mx) mx = s[t];
+        }
+        float den = c->sinks ? expf(c->sinks[h] - mx) : 0.0f;
+        for (int t = 0; t < n; t++) { s[t] = expf(s[t] - mx); den += s[t]; }
+        memset(o, 0, sizeof(float) * (size_t)hd);
+        for (int t = 0; t < n; t++) {
+            const float w = s[t] / den;
+            const float *k = c->K + (size_t)t * hd;
+            for (int i = 0; i < hd; i++) o[i] += w * k[i];
+        }
+    }
+    free(s);
+}
+RC_API int rc_ds_attn(const float *q, const float *K, int n, int n_head, int hd,
+                      float scale, const float *sinks, float *out) {
+    if (n < 1 || n_head < 1 || hd < 1) return -1;
+    rc_init();
+    dsat_ctx c = { q, K, sinks, out, n, hd, scale };
+    rc_pfor(n_head, 1, dsat_run, &c);
+    return 0;
+}

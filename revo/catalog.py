@@ -51,6 +51,12 @@ CATALOG: tuple[Entry, ...] = (
           "DeepSeek", "256 experts, 8 per token"),
     Entry("deepseek-v3.2", "unsloth/DeepSeek-V3.2-GGUF", 671.0, 36.6,
           "DeepSeek", "256 experts, 8 per token"),
+    Entry("deepseek-v4.1-flash", "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", 552.0,
+          15.0, "DeepSeek", "the 1214 release; 384 experts, 6 per token, and a "
+          "197B-row-lookup table that stays on the drive (110 GB or more on "
+          "top of the model's own files); text only here"),
+    Entry("mistral-5-nano", "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", 95.2,
+          6.7, "Mistral", "NemoChonk Nano preview; 512 experts, 10 per token"),
     Entry("glm-4.7-flash", "unsloth/GLM-4.7-Flash-GGUF", 29.9, 3.6, "GLM",
           "64 experts, 4 per token; small enough for a 16 GB laptop"),
     Entry("glm-4.5-air", "unsloth/GLM-4.5-Air-GGUF", 110.5, 14.3, "GLM",

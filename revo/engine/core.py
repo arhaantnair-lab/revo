@@ -34,11 +34,28 @@ from .base import ChatChunk, Engine, GenParams
 KV_BUDGET_GB = 2.0
 CTX_FLOOR = 2048
 
+# DeepSeek V4 writes its calls between these, several to a block
+DSML = "\uff5cDSML\uff5c"
 _TAGS = {
-    "text": [("<think>", "think"), ("<tool_call>", "tool")],
+    "text": [("<think>", "think"), ("<tool_call>", "tool"), (f"<{DSML} calls>", "dsml")],
     "think": [("</think>", "text")],
     "tool": [("</tool_call>", "text")],
+    "dsml": [(f"</{DSML} calls>", "text")],
 }
+
+
+def kv_per_token(g, c) -> int:
+    """Bytes of conversation memory a token takes (for sizing the window)."""
+    if g.arch == "deepseek41":
+        # compressed keys from four layers, not a key and a value per layer
+        ratios = [int(r) for r in g.kv("attention.compress_ratios") or []]
+        width = c.head_dim + int(g.kv("attention.indexer.key_length", 0) or 0)
+        n = int(sum(width * 4 / ratios[int(s)]
+                    for s in g.kv("attention.kv_source_layers") or []
+                    if int(s) < len(ratios) and ratios[int(s)]))
+        if n:
+            return n
+    return c.n_layer * c.n_head_kv * (c.head_dim + 4) * 2
 
 
 class _Cancelled(Exception):
@@ -62,13 +79,22 @@ class StreamSplitter:
     def _emit(self, kind: str, text: str, out: list) -> None:
         if not text:
             return
-        if kind == "tool":
+        if kind in ("tool", "dsml"):
             self.tool_buf += text
         else:
             out.append((kind, text))
 
     def _close_tool(self, out: Optional[list] = None) -> None:
         raw = self.tool_buf
+        if self.mode == "dsml" or f"<{DSML} invoke" in raw:
+            self.tool_buf = ""
+            calls = parse_dsml_calls(raw)
+            for call in calls:
+                call["id"] = f"call_{len(self.calls) + 1}"
+                self.calls.append(call)
+            if not calls and raw.strip() and out is not None:
+                out.append(("text", f"<{DSML} calls>" + raw + f"</{DSML} calls>"))
+            return
         call = parse_tool_call(raw, self.schemas)
         self.tool_buf = ""
         if call is not None:
@@ -90,7 +116,7 @@ class StreamSplitter:
                 i, tag, nxt = min(hits)
                 self._emit(self.mode, self.buf[:i], out)
                 self.buf = self.buf[i + len(tag):]
-                if self.mode == "tool":
+                if self.mode in ("tool", "dsml"):
                     self._close_tool(out)
                 self.mode = nxt
                 continue
@@ -111,7 +137,7 @@ class StreamSplitter:
         out: list[tuple[str, str]] = []
         self._emit(self.mode, self.buf, out)
         self.buf = ""
-        if self.mode == "tool" or self.tool_buf:
+        if self.mode in ("tool", "dsml") or self.tool_buf:
             self._close_tool(out)       # the model stopped before closing it
         return out
 
@@ -225,8 +251,12 @@ def tool_schemas(tools: Optional[list]) -> dict:
 
 def _call_so_far(buf: str, tokens: int) -> dict:
     """What can be said of a tool call while it is still being written."""
-    m = re.search(r"<function=([^>\s]+)", buf) or re.search(r'"name"\s*:\s*"([^"]+)"', buf)
+    last = buf[buf.rfind(f"<{DSML} invoke"):] if f"<{DSML} invoke" in buf else buf
+    m = re.search(r"<function=([^>\s]+)", buf) or re.search(r'invoke name="([^"]+)"', last) \
+        or re.search(r'"name"\s*:\s*"([^"]+)"', buf)
     p = re.search(r"<parameter=(?:path|file_path|file|command|query)>\s*([^\n<]+)", buf) \
+        or re.search(r'parameter name="(?:path|file_path|file|command|query)"[^>]*>\s*([^\n<]+)',
+                     last) \
         or re.search(r'"(?:path|file_path|file|command|query)"\s*:\s*"([^"]+)"', buf)
     return {"name": m.group(1) if m else "", "about": p.group(1).strip() if p else "",
             "tokens": tokens, "lines": buf.count("\n")}
@@ -274,6 +304,42 @@ def _parse_function_call(s: str, schemas: Optional[dict]) -> Optional[dict]:
                 pass
         args[key] = val
     return {"id": "", "name": name, "arguments": json.dumps(args, ensure_ascii=False)}
+
+
+_DS_INVOKE = re.compile(
+    rf'<{DSML} invoke name="([^"]*)"\s*>(.*?)(?:</{DSML} invoke>|(?=<{DSML} invoke)|\Z)', re.S)
+_DS_PARAM = re.compile(
+    rf'<{DSML} parameter name="([^"]*)"(?:\s+string="(true|false)")?\s*>'
+    rf'(.*?)(?:</{DSML} parameter>|(?=<{DSML} parameter)|\Z)', re.S)
+
+
+def parse_dsml_calls(raw: str) -> list[dict]:
+    """DeepSeek V4's calls: any number of
+
+        <|DSML| invoke name="tool">
+        <|DSML| parameter name="key" string="true">text as it is</|DSML| parameter>
+        <|DSML| parameter name="n" string="false">3</|DSML| parameter>
+        </|DSML| invoke>
+
+    (the bars are the full-width ones). string="false" marks a value written
+    as JSON."""
+    calls = []
+    for m in _DS_INVOKE.finditer(raw):
+        name, args = m.group(1).strip(), {}
+        if not name:
+            continue
+        for pm in _DS_PARAM.finditer(m.group(2)):
+            key, is_text, val = pm.group(1), pm.group(2) != "false", pm.group(3)
+            if not is_text:
+                try:
+                    args[key] = json.loads(val.strip())
+                    continue
+                except Exception:
+                    pass
+            args[key] = val
+        calls.append({"id": "", "name": name,
+                      "arguments": json.dumps(args, ensure_ascii=False)})
+    return calls
 
 
 def parse_tool_call(raw: str, schemas: Optional[dict] = None) -> Optional[dict]:
@@ -468,7 +534,7 @@ class CoreEngine(Engine):
 
     # -- lifecycle ---------------------------------------------------------
     async def start(self, timeout: float = 900.0, on_log=None) -> None:
-        from ..native.fast import FastModel
+        from ..native.fast import load_model
         from ..native.gguf_file import GGUFFile
         from ..native.model import ModelConfig
 
@@ -476,13 +542,13 @@ class CoreEngine(Engine):
             g = GGUFFile(self.model_path)
             try:
                 c = ModelConfig(g)
-                per_token = c.n_layer * c.n_head_kv * (c.head_dim + 4) * 2
+                per_token = kv_per_token(g, c)
                 train = c.n_ctx_train
             finally:
                 g.close()
             self.n_ctx = min(capped_ctx(self.want_ctx, per_token,
                                         kv_budget_gb()), train)
-            return FastModel(self.model_path, n_ctx=self.n_ctx,
+            return load_model(self.model_path, n_ctx=self.n_ctx,
                              n_threads=self.threads,
                              experts_used=self.experts,
                              ram_cap_gb=self.ram_cap_gb,
@@ -864,7 +930,7 @@ class CoreEngine(Engine):
                     self.checkpoint_file_ctx()
             else:
                 c = m.cfg
-                per_token = c.n_layer * c.n_head_kv * (c.head_dim + 4) * 2
+                per_token = kv_per_token(m.file, c)
                 fit = min(capped_ctx(want or self.want_ctx, per_token,
                                      kv_budget_gb()), m.max_window())
                 if m.pos + 1 > fit:
@@ -903,6 +969,7 @@ class CoreEngine(Engine):
         raw = self.model.file.meta.get("tokenizer.chat_template")
         if not raw:
             return None
+        self._tmpl_words = DSML not in raw
         try:
             from jinja2.sandbox import ImmutableSandboxedEnvironment
             env: Any = ImmutableSandboxedEnvironment(
@@ -927,8 +994,10 @@ class CoreEngine(Engine):
             return None
 
     @staticmethod
-    def _for_template(messages: list[dict]) -> list[dict]:
-        """Tool-call arguments arrive as JSON text; templates want objects."""
+    def _for_template(messages: list[dict], words: bool = True) -> list[dict]:
+        """Tool-call arguments arrive as JSON text; templates want objects.
+        words=False: true/false/null stay values (DeepSeek's template asks
+        each argument whether it is text)."""
         out = []
         for m in messages:
             tcs = m.get("tool_calls")
@@ -945,7 +1014,7 @@ class CoreEngine(Engine):
                         fn["arguments"] = json.loads(a)
                     except Exception:
                         fn["arguments"] = {"input": a}
-                if isinstance(fn.get("arguments"), dict):
+                if words and isinstance(fn.get("arguments"), dict):
                     fn["arguments"] = {
                         k: _Word(v) if v is None or isinstance(v, bool) else v
                         for k, v in fn["arguments"].items()}
@@ -968,7 +1037,7 @@ class CoreEngine(Engine):
 
     def _render(self, messages: list[dict], params: GenParams,
                 tools: Optional[list]) -> str:
-        msgs = self._for_template(messages)
+        msgs = self._for_template(messages, words=getattr(self, "_tmpl_words", True))
         if self._template is not None:
             try:
                 kw: dict = dict(messages=msgs, tools=tools or None,

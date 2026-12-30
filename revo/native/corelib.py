@@ -390,6 +390,15 @@ def load() -> Optional[ctypes.CDLL]:
     lib.rc_prompt_any_ok.argtypes = [ctypes.POINTER(RcModel)]
     lib.rc_prompt_any_ok.restype = i32
     lib.rc_exp.restype = None
+    f32 = ctypes.c_float
+    lib.rc_ds_round.argtypes = [vp, i64, i32, i32, i32]; lib.rc_ds_round.restype = i32
+    lib.rc_ds_mix.argtypes = [vp, vp, i32, i32, vp, vp, i32, f32, f32, vp, vp, vp]
+    lib.rc_ds_mix.restype = i32
+    lib.rc_ds_experts.argtypes = [i32, vp, i32, vp, i32, vp, vp, i32, i64, i64, vp, vp, vp,
+                                  i32, f32, vp]
+    lib.rc_ds_experts.restype = i32
+    lib.rc_xc_want.argtypes = [vp, vp, i32]; lib.rc_xc_want.restype = i32
+    lib.rc_ds_attn.argtypes = [vp, vp, i32, i32, i32, f32, vp, vp]; lib.rc_ds_attn.restype = i32
     lib.rc_simd_report.argtypes = [ctypes.c_char_p, i32]; lib.rc_simd_report.restype = i32
     lib.rc_simd_enable.argtypes = [i32]; lib.rc_simd_enable.restype = None
     lib.rc_simd_selfcheck.argtypes = []; lib.rc_simd_selfcheck.restype = i32

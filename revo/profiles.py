@@ -54,6 +54,9 @@ PROFILES: dict[str, HW] = {
     "mac-m3-18":     _apple("M3", 18, 102.4, 8, 4),
     "mac-m4-16":     _apple("M4", 16, 120.0, 10, 4),
     "mac-m4-pro-24": _apple("M4 Pro", 24, 273.0, 12, 8),
+    "mac-m4-32":     _apple("M4", 32, 120.0, 10, 4),
+    "mac-m2-pro-32": _apple("M2 Pro", 32, 200.0, 12, 8),
+    "mac-m1-max-32": _apple("M1 Max", 32, 400.0, 10, 8),
     "mac-m4-max-64": _apple("M4 Max", 64, 546.0, 16, 12),
     "mac-m2-ultra-192": _apple("M2 Ultra", 192, 800.0, 24, 16),
 

@@ -848,6 +848,64 @@ i5-12450H): 1.2-1.7 tok/s for the first seconds after a rest, about 0.4 once
 the laptop had cut its processor's power, which it did after 2-3 seconds of
 load that day.
 
+**DeepSeek V4.1 Flash** (the 1214 release, `deepseek41`: 552B with about
+15B used per token, plus a 197B-value lookup table) is an architecture the
+engine has too, in `revo/native/ds41.py`. It is built to keep little per
+token, which is what lets a small machine hold a long conversation with it:
+
+- **Four copies of the state**, mixed around every sublayer by a small
+  matrix worked out from the state itself.
+- **Attention over the last 128 tokens as they are, and older text through
+  compressed keys** (one per two tokens in layers 2-19, one per token
+  after), made by four layers and shared by the rest; an indexer picks the
+  512 a token looks at. A token's attention costs the same at 1,000 tokens
+  as at 1,000,000, and the conversation takes about 6 KB a token here
+  (a 35B Qwen takes 40).
+- **A table of 768 million rows** that two layers look 48 rows up in, by
+  hashing the last 2-4 tokens. It is 110 GB in the smallest file and is
+  never loaded: the rows are read from the drive as they are needed.
+- **384 experts a layer, 6 used**, read from the drive into a fixed number
+  of slots when the model is bigger than the RAM limit; a layer's likely
+  experts are asked for while its attention is being worked out.
+- Its tool calls (`<｜DSML｜ calls>` blocks, several calls to a block) are
+  read by the agent like the other formats.
+
+`tests/test_deepseek41.py` runs a small model with every one of those parts
+against `tests/ds41_ref.py`, a float64 reading of the code DeepSeek
+published: scores agree to 1e-4 of the largest, the 8-bit and 4-bit
+rounding of what the model keeps is bit for bit the reference's, and
+experts read from the drive give the scores of experts in memory. The
+headers of the published `UD-IQ1_S` files pass the engine's checks, the
+tokenizer round-trips and the prompt template renders. **No real file has
+been run**: the smallest is 233 GB (7 GB every token uses, 115 GB of
+experts, 110 GB of table).
+
+`revo pull deepseek-v4.1-flash` fetches it. Speed, on a stand-in with the
+real layer sizes and weight formats (random weights, 6 of the 40 layers,
+all in RAM, i5-12450H): the matrices of one layer took 5.8 ms for
+attention and 5.2 ms for the experts, which with the vocabulary matrix
+(12 ms) comes to roughly 0.6 s a token, **1.5-2 tok/s, as an estimate**:
+the laptop cut its processor to an eighth before a whole token could be
+timed with attention in the core. With the experts on a drive, add what
+reading the ones not in a slot takes; a token uses 1.8 GB of them.
+Not built for it: the picture encoder, its draft head, reading a prompt
+several tokens at a time, saving a conversation to a file, the GPU.
+
+**Mistral 5 Nano and DeepSeek V4.1 Flash on a 32 GB Mac.** Not measured:
+nothing here has been run on a Mac. What the sizes say:
+
+- Mistral 5 Nano's smallest file (27 GB) fits in 32 GB, so nothing is read
+  from the drive while it runs; a token uses 6.7B weights. Its full-size
+  files (50 GB and up) do not fit, and their experts come from the SSD.
+- DeepSeek keeps 7 GB in memory, which leaves room for about a fifth of its
+  experts. Each token needs 1.8 GB of experts, so its speed is set by how
+  often a token's experts are already in a slot, which only the real
+  weights can show, and by the SSD.
+
+`revo plan --for mac-m1-max-32` (also `mac-m2-pro-32`, `mac-m4-32`) plans
+for those machines; its speed figure for DeepSeek does not yet know that
+the table stays on the drive.
+
 **Drafting.** Something cheap guesses the next few tokens and the model
 checks them: it works through the token it chose and the guesses in one
 pass, and the guesses that are what it would have chosen anyway cost no
