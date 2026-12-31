@@ -554,24 +554,92 @@ def test_a_small_model_with_running_state_drafts_too(tmp_path):
         a.close(); b.close()
 
 
-def test_a_draft_model_with_another_tokenizer_is_refused(tmp_path):
-    from revo.native.fast import FastModel
+def test_a_draft_model_with_another_tokenizer_drafts_through_text(tmp_path):
+    """Token numbers mean nothing between two tokenizers, so the guesses
+    pass through text. Whatever the small model says, the tokens generated
+    are the model's own."""
     rng = np.random.default_rng(72)
     big, small, V = _pair_of_models(tmp_path, rng, same_vocab=False)
-    m = FastModel(big, n_ctx=64, **LOAD)
+    a, b = _two(big)
     try:
-        d = m.make_drafter(draft_model=small, lookup=False)
-        assert d is None and "different tokenizer" in m.draft_note and "tokens" in m.draft_note
-        assert m.lib.rc_get_threads() == 2
+        prompt = [int(x) for x in rng.integers(0, V, 16)]
+        truth = _generate(a, prompt, 24, SAMPLING["greedy"])
+        d = b.make_drafter(draft_model=small, lookup=False)
+        assert isinstance(d, draft.TextDrafter), b.draft_note
+        assert "through text" in d.describe() and b.lib.rc_get_threads() == 2
+        spec = draft.Speculator(b, d, 2)
+        assert _generate(b, prompt, 24, SAMPLING["greedy"], spec) == truth
+        assert same_state(a, b)
         # same size, one token spelt differently
-        a = types.SimpleNamespace(tokens=["a", "b", "c"])
-        assert draft.same_vocabulary(a, types.SimpleNamespace(tokens=["a", "b", "c"])) == ""
-        assert "token 1" in draft.same_vocabulary(a, types.SimpleNamespace(tokens=["a", "x", "c"]))
-        # with lookup on, the model still drafts, and says what was left out
-        d = m.make_drafter(draft_model=small)
-        assert isinstance(d, draft.LookupDrafter) and "different tokenizer" in m.draft_note
+        x = types.SimpleNamespace(tokens=["a", "b", "c"])
+        assert draft.same_vocabulary(x, types.SimpleNamespace(tokens=["a", "b", "c"])) == ""
+        assert "token 1" in draft.same_vocabulary(x, types.SimpleNamespace(tokens=["a", "x", "c"]))
     finally:
-        m.close()
+        a.close(); b.close()
+
+
+class _Reciter:
+    """Stands in for a small model: it knows one text by heart and, given
+    the start of it in its own tokens (single characters), says what comes
+    next; given anything else, a full stop."""
+
+    def __init__(self, tok, text):
+        self.tok, self.text, self.seq, self.pos, self.n_ctx = tok, text, [], 0, 1 << 20
+        self.file = types.SimpleNamespace(paths=[])
+        self.read = 0
+
+    def forward(self, ids):
+        self.seq += [int(i) for i in ids]
+        self.pos = len(self.seq)
+        self.read += len(ids)
+        have = self.tok.decode(self.seq)
+        nxt = self.text[len(have)] if self.text.startswith(have) and len(have) < len(self.text) else "."
+        out = np.zeros((1, self.tok.n_vocab), np.float32)
+        out[0, self.tok.encode(nxt, add_special=False)[0]] = 1.0
+        return out
+
+    def truncate(self, n):
+        del self.seq[n:]
+        self.pos = len(self.seq)
+        return self.pos
+
+    def snapshot(self): pass
+    def close(self): pass
+
+
+def test_guesses_pass_through_text_between_two_tokenizers():
+    from revo.native.tokenizer import Tokenizer
+    chars = list("abcdefghijklmnopqrstuvwxyz.") + ["\u0120", "\u010a"]     # space, line break
+    small_tok = Tokenizer(chars, [1] * len(chars), [])
+    words = ["th", "he", "the", "in", "\u0120the", "at", "en"]
+    merges = ["t h", "h e", "th e", "i n", "\u0120 the", "a t", "e n"]
+    big_tok = Tokenizer(chars + words, [1] * (len(chars) + len(words)), merges)
+    line = "the cat in the hat then the hen in the inn\n"
+    text = line * 40
+    assert small_tok.decode(small_tok.encode(text, add_special=False)) == text
+    conv = big_tok.encode(text, add_special=False)
+    assert big_tok.decode(conv) == text and len(conv) < len(text)
+    model = types.SimpleNamespace(tok=big_tok, pos=0, n_ctx=1 << 20, lib=None, blas_threads=0)
+    d = draft.TextDrafter(model, "reciter.gguf", small=_Reciter(small_tok, text))
+    right = asked = 0
+    for at in (5, 17, 60, 200, 201, 202, 333, 120, 400):      # forwards, and back
+        model.pos = at
+        d.sync(conv[:at])
+        # the small model holds the conversation, in its own tokens
+        assert small_tok.decode(d.own) == big_tok.decode(conv[:at])
+        got = d.propose(conv[at], 3)
+        asked += 1
+        assert 0 < len(got) <= 3
+        right += got == conv[at + 1:at + 1 + len(got)]
+    assert right >= asked - 1, (right, asked)
+    # only the end of a long conversation was cut into tokens again
+    assert d._cut_at > 0 and len(d._cut) > 0
+    before = d.s.read
+    model.pos = 401
+    d.sync(conv[:401])
+    assert d.s.read - before < 40
+    # what the small model says that is not text ends the draft
+    assert d._for_model([], 3) == []
 
 
 def test_lookup_first_then_the_small_model(tmp_path):

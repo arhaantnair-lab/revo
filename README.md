@@ -888,8 +888,25 @@ attention and 5.2 ms for the experts, which with the vocabulary matrix
 the laptop cut its processor to an eighth before a whole token could be
 timed with attention in the core. With the experts on a drive, add what
 reading the ones not in a slot takes; a token uses 1.8 GB of them.
-Not built for it: the picture encoder, its draft head, reading a prompt
-several tokens at a time, saving a conversation to a file, the GPU.
+Not built for it: the picture encoder, its own draft head, saving a
+conversation to a file, the GPU.
+
+**Drafting for DeepSeek.** It takes up to 8 tokens in one pass, the later
+ones guesses that are kept or taken back one by one (a prompt is read 8
+tokens to a pass the same way); the scores are bit for bit those of one
+token at a time. The guesses come from the conversation itself and from a
+small model. A small model no longer needs the big one's tokenizer: with
+another tokenizer its guesses pass through text (`TextDrafter`), which is
+what lets `deepseek-distill-9b`, a Qwen3.5 9B taught by DeepSeek V4.1
+Flash, draft for it; `revo pull deepseek-v4.1-flash` offers it. What a
+guess is worth here: on the stand-in a pass of 4 tokens took 2.1 to 3.3
+times a pass of one (the laptop's speed was moving during the run), so a
+drafter that is always right gives 1.2x to 1.9x, and a real one less. Each
+token still runs its own experts; only the attention matrices are shared.
+
+**Cut-down DeepSeek builds** (half the experts, 92 GB) are published for
+the earlier 1017 release only, in a layout this engine does not read yet
+(another n-gram part, no table file); for 1214 there are none as GGUF.
 
 **Mistral 5 Nano and DeepSeek V4.1 Flash on a 32 GB Mac.** Not measured:
 nothing here has been run on a Mac. What the sizes say:

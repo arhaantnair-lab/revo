@@ -129,7 +129,7 @@ def find_draft_model(cfg=None, spec=None) -> tuple[Optional[Path], str]:
             return None, ""
         try:
             from .. import hub, models
-            small = models.default_drafter(spec)
+            small = models.default_drafter(spec, local_only=True)
             got = hub.find_local_spec(small) if small is not None else None
         except Exception:
             return None, ""
@@ -434,6 +434,7 @@ class ModelDrafter(Drafter):
     0 leaves the pool as the model has it. It runs on the processor."""
 
     name = "draft model"
+    extra = 0                         # tokens drafted beyond the ones asked for
 
     def __init__(self, model, path: str | Path, threads: int = 0, small=None):
         from .fast import FastModel, Unsupported
@@ -449,7 +450,7 @@ class ModelDrafter(Drafter):
         finally:
             if main_threads:
                 self.lib.rc_set_threads(main_threads)     # loading a model sets the pool
-        why = same_vocabulary(model.tok, self.s.tok)
+        why = self._check_vocabulary()
         if why:
             self.s.close()
             raise Unsupported(f"it has a different tokenizer ({why})")
@@ -460,6 +461,21 @@ class ModelDrafter(Drafter):
             self.ram_bytes = sum(Path(q).stat().st_size for q in self.s.file.paths)
         except Exception:
             self.ram_bytes = 0
+
+    def _check_vocabulary(self) -> str:
+        return same_vocabulary(self.m.tok, self.s.tok)
+
+    def _for_small(self, tokens: list[int]) -> list[int]:
+        """The conversation, in the small model's tokens."""
+        return tokens
+
+    def _for_model(self, drafted: list[int], n: int) -> list[int]:
+        """What the small model wrote, in the model's tokens."""
+        return drafted[:n]
+
+    def _stop(self, token: int) -> bool:
+        """Whether the small model's guess ends the draft."""
+        return False
 
     # -- what the model tells it -------------------------------------------
     def advance(self, token: int, pos: int, hidden) -> None:
@@ -477,7 +493,7 @@ class ModelDrafter(Drafter):
 
     def sync(self, tokens: list[int]) -> None:
         self.hist.h = [int(t) for t in tokens]
-        self._catch_up(self.hist.h)
+        self._catch_up(self._for_small(self.hist.h))
 
     def resize(self, n_ctx: int) -> None:
         try:
@@ -527,30 +543,37 @@ class ModelDrafter(Drafter):
     def propose(self, token: int, n: int) -> list[int]:
         h = self.hist.h
         s = self.s
-        if h is None or len(h) != self.m.pos or n < 1 or len(h) + 1 + n > s.n_ctx:
+        if h is None or len(h) != self.m.pos or n < 1:
             return []
-        logits = self._catch_up(h + [int(token)])
+        want = self._for_small(h + [int(token)])
+        if not want or len(want) + n + self.extra > s.n_ctx:
+            return []
+        logits = self._catch_up(want)
         if logits is None:                # it already holds this: its scores are gone
-            same = s.truncate(len(h))
+            same = s.truncate(len(want) - 1)
             del self.own[same:]
-            logits = self._catch_up(h + [int(token)])
+            logits = self._catch_up(want)
             if logits is None:
                 return []
         out: list[int] = []
+        most = n + self.extra
 
         def run():
             lg = logits
-            for i in range(n):
+            for i in range(most):
                 t = int(np.argmax(lg[-1]))
+                if self._stop(t):
+                    break
                 out.append(t)
-                if i + 1 < n:
+                if i + 1 < most:
                     lg = s.forward([t])
                     self.own.append(t)
                     self.read += 1
         self._with_threads(run)
         self.calls += 1
-        self.drafted += len(out)
-        return out
+        got = self._for_model(out, n)
+        self.drafted += len(got)
+        return got
 
     def describe(self) -> str:
         t = f", {self.threads} threads" if self.threads else ""
@@ -562,6 +585,107 @@ class ModelDrafter(Drafter):
             self.s.close()
         except Exception:
             pass
+
+
+class TextDrafter(ModelDrafter):
+    """A small model with a tokenizer of its own. The two models cannot
+    exchange token numbers, so they exchange text: the small one reads the
+    conversation as text cut into its own tokens, and what it writes is cut
+    into the model's tokens to be the guesses. A guess that is cut another
+    way than the model would have written it is a wrong guess like any
+    other; the model's own choice stands, as always.
+
+    Cutting a long conversation again for every guess would cost more than
+    the guess saves, so the text and its tokens are kept and only the end
+    is cut again: everything up to the last line break well before the end
+    is taken as cut for good."""
+
+    name = "draft model (through text)"
+    extra = 2                 # its tokens and the model's are not the same length
+    KEEP_BACK = 96            # characters at the end that are always cut again
+
+    def __init__(self, model, path, threads: int = 0, small=None):
+        self._ids: list[int] = []         # the model's tokens the text below is for
+        self._bytes = b""                 # their text, as bytes
+        self._marks: list[int] = []       # bytes after each of those tokens
+        self._cut_at = 0                  # bytes of the text that are cut for good
+        self._cut: list[int] = []         # the small model's tokens for them
+        super().__init__(model, path, threads=threads, small=small)
+        self._stops = set(self.s.tok.stop_ids())
+
+    def _check_vocabulary(self) -> str:
+        return ""
+
+    def _stop(self, token: int) -> bool:
+        return token in self._stops or not self.s.tok.decode_bytes(token)
+
+    def _text(self, tokens: list[int]) -> bytes:
+        ids, marks = self._ids, self._marks
+        same, top = 0, min(len(ids), len(tokens))
+        while same < top and ids[same] == tokens[same]:
+            same += 1
+        if same < len(ids):
+            del ids[same:], marks[same:]
+            self._bytes = self._bytes[:marks[-1] if marks else 0]
+            if self._cut_at > len(self._bytes):
+                self._cut_at, self._cut = 0, []
+        tok, add = self.m.tok, []
+        for t in tokens[same:]:
+            add.append(tok.decode_bytes(int(t)))
+        if add:
+            at = len(self._bytes)
+            for t, b in zip(tokens[same:], add):
+                at += len(b)
+                ids.append(int(t))
+                marks.append(at)
+            self._bytes += b"".join(add)
+        return self._bytes
+
+    def _for_small(self, tokens: list[int]) -> list[int]:
+        raw = self._text(tokens)
+        enc = self.s.tok.encode
+        # move the part that is cut for good up to a line break well back
+        to = raw.rfind(b"\n", self._cut_at, max(self._cut_at, len(raw) - self.KEEP_BACK)) + 1
+        if to > self._cut_at:
+            piece = raw[self._cut_at:to].decode("utf-8", "replace")
+            self._cut += enc(piece, add_special=not self._cut)
+            self._cut_at = to
+        tail = raw[self._cut_at:].decode("utf-8", "ignore")
+        if not tail:
+            return list(self._cut)
+        return self._cut + enc(tail, add_special=not self._cut)
+
+    def _for_model(self, drafted: list[int], n: int) -> list[int]:
+        if not drafted:
+            return []
+        raw = b"".join(self.s.tok.decode_bytes(t) for t in drafted)
+        text = raw.decode("utf-8", "ignore")
+        if not text:
+            return []
+        got = self.m.tok.encode(text, add_special=False)
+        # the last one may be the start of something longer: leave it out
+        # unless the draft was cut short anyway
+        return got[:n] if len(got) > n else got[:-1]
+
+    def describe(self) -> str:
+        return super().describe().replace("the small model", "the small model (its own "
+                                          "tokenizer: guesses pass through text)")
+
+
+def small_model_drafter(model, path, threads: int = 0, small=None):
+    """A small model as a drafter: by token number when it has the model's
+    tokenizer, through text when it has not."""
+    from .fast import FastModel
+    main_threads = int(getattr(model, "blas_threads", 0) or 0)
+    if small is None:
+        try:
+            small = FastModel(Path(path), n_ctx=model.n_ctx,
+                              n_threads=threads or main_threads, device="cpu")
+        finally:
+            if main_threads:
+                model.lib.rc_set_threads(main_threads)
+    kind = TextDrafter if same_vocabulary(model.tok, small.tok) else ModelDrafter
+    return kind(model, path, threads=threads, small=small)
 
 
 class ChainDrafter(Drafter):

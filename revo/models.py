@@ -1290,12 +1290,26 @@ DRAFTER_MIN_B = 16.0      # models this big and up get a small drafter by defaul
 DRAFTER_MAX_B = 5.0       # "a 4B": the family's largest plain model up to this size
 
 
-def default_drafter(spec: ModelSpec) -> Optional[ModelSpec]:
+def default_drafter(spec: ModelSpec, local_only: bool = False):
     """The small model that drafts for `spec` unless another is named: the
-    4B of its own family (the same tokenizer), for models of 16B and up.
-    None when the family has no such model."""
+    one the catalogue names for it, else the 4B of its own family (the same
+    tokenizer), for models of 16B and up. None when there is no such model.
+    local_only: nothing is looked up online; a catalogue model that is not
+    on the drive comes back as its name, repo and size only."""
     if spec.params_b < DRAFTER_MIN_B or spec.kind == "embed":
         return None
+    from . import catalog, hub
+    named = catalog.find(getattr(catalog.find(spec.alias), "drafter", "") or "")
+    if named is not None:
+        if not local_only or hub.find_local(named.repo) is not None:
+            try:
+                return spec_from_repo(named.repo)
+            except Exception:
+                if not local_only:
+                    return None
+        import types
+        return types.SimpleNamespace(alias=named.alias, repo=named.repo,
+                                     params_b=named.params_b, alt_repos=())
     sib = [m for m in REGISTRY.values()
            if m.family == spec.family and m.alias != spec.alias
            and m.kind == "chat" and not m.is_moe and not m.vision

@@ -18,6 +18,7 @@ class Entry:
     active_b: float          # == params_b for a dense model
     family: str
     note: str = ""
+    drafter: str = ""        # the alias of the small model that drafts for it
 
     @property
     def is_moe(self) -> bool:
@@ -54,7 +55,12 @@ CATALOG: tuple[Entry, ...] = (
     Entry("deepseek-v4.1-flash", "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", 552.0,
           15.0, "DeepSeek", "the 1214 release; 384 experts, 6 per token, and a "
           "197B-row-lookup table that stays on the drive (110 GB or more on "
-          "top of the model's own files); text only here"),
+          "top of the model's own files); text only here",
+          drafter="deepseek-distill-9b"),
+    Entry("deepseek-distill-9b",
+          "Jackrong/DeepSeek-V4.1-Flash-1017-Distill-Qwen-9B-GGUF", 9.0, 9.0,
+          "DeepSeek", "a Qwen3.5 9B taught by DeepSeek V4.1 Flash: drafts for "
+          "it (its tokenizer is Qwen's, so its guesses pass through text)"),
     Entry("mistral-5-nano", "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", 95.2,
           6.7, "Mistral", "NemoChonk Nano preview; 512 experts, 10 per token"),
     Entry("glm-4.7-flash", "unsloth/GLM-4.7-Flash-GGUF", 29.9, 3.6, "GLM",

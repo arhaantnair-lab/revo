@@ -2409,7 +2409,7 @@ class FastModel:
             parts.append(draft.LookupDrafter(self))
         if draft_model:
             try:
-                parts.append(draft.ModelDrafter(self, draft_model, threads=threads))
+                parts.append(draft.small_model_drafter(self, draft_model, threads=threads))
             except (Unsupported, OSError, KeyError, ValueError, MemoryError) as e:
                 self.draft_notes.append(f"the draft model cannot be used: {e}")
         if len(parts) < 2 and (path or self.file.arch in draft.DRAFT_ARCHS):

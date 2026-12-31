@@ -287,3 +287,63 @@ def test_its_tool_calls_are_read():
         {"id": "1", "function": {"name": "f", "arguments": '{"a": true}'}}]}]
     kept = CoreEngine._for_template(msgs, words=False)[0]["tool_calls"][0]["function"]
     assert kept["arguments"]["a"] is True
+
+
+def test_guessed_tokens_go_through_in_one_pass(tmp_path, monkeypatch):
+    """Several tokens to a pass, the later ones guesses: the bits of one
+    token at a time, a wrong guess leaves nothing behind, and a prompt read
+    eight tokens to a pass ends where one read token by token does."""
+    from revo.native import draft
+    rng = np.random.default_rng(17)
+    path, W, cfg = _build(tmp_path, rng)
+    tokens = [int(t) for t in rng.integers(0, V, size=44)]
+    a, b = load_model(path, n_ctx=256), load_model(path, n_ctx=256)
+    try:
+        assert b.can_multi() and b.multi_max() >= 4
+        monkeypatch.setattr(a, "batch", 1)
+        la = a.forward(tokens[:30])[0].astype(np.float64)
+        lb = b.forward(tokens[:30])[0].astype(np.float64)       # 8 to a pass
+        assert np.array_equal(lb, la)
+        one = np.stack([a.forward([t])[0] for t in tokens[30:38]]).astype(np.float64)
+
+        rows = b.decode_multi(tokens[30:34]).astype(np.float64)
+        assert rows.shape == (4, V) and b.pos == 31 and b.multi_pending() == 3
+        assert np.array_equal(rows, one[:4])
+        b.multi_accept()
+        assert b.pos == 32 and b.multi_pending() == 2
+        # the next guess was wrong: the model goes on from its own token
+        b.multi_drop()
+        assert b.multi_pending() == 0
+        rest = np.stack([b.forward([t])[0] for t in tokens[32:38]]).astype(np.float64)
+        assert np.array_equal(rest, one[2:])
+        assert b.pos == a.pos == 38
+        assert b.truncate(34) == 34 and a.truncate(34) == 34
+        assert np.array_equal(b.forward(tokens[34:36]), a.forward(tokens[34:36]))
+
+        # generating with guesses from the conversation itself
+        def generate(m, spec=None):
+            m.reset()
+            lg = m.forward(tokens[:12] + tokens[:8])
+            out = []
+            for _ in range(24):
+                out.append(int(np.argmax(lg[-1])))
+                lg = spec.step(out[-1]) if spec else m.forward([out[-1]])
+            if spec:
+                spec.finish()
+            return out
+        plain = generate(a)
+        assert isinstance(b.make_drafter(lookup=True), draft.LookupDrafter)
+
+        class Knows(draft.Drafter):               # right twice, then wrong once
+            def propose(self, token, n):
+                at = b.pos - 20 + 1
+                return [t if (at + i) % 3 else (t + 1) % V
+                        for i, t in enumerate(plain[at:at + n])]
+        for ahead in (1, 3):
+            spec = draft.Speculator(b, Knows(), ahead)
+            assert generate(b, spec) == plain
+            assert b.pos == 20 + 24
+            st = spec.stats()
+            assert 0 < st["accepted"] < st["proposed"]
+    finally:
+        a.close(); b.close()

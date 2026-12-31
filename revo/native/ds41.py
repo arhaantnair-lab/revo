@@ -52,6 +52,8 @@ TABLE = "per_layer_token_embd.weight"
 RING = 1024           # keys kept per layer: the window, and room to go back
 SNAPS_KEPT = 8
 BATCH_TAIL = 4
+MULTI_MAX = 8         # tokens to one pass when the later ones are guesses
+PROMPT_BATCH = 8      # tokens to one pass while a prompt is read
 _EXPERT = re.compile(r"\.ffn_(gate|up|down)_exps\.weight$")
 
 _LAYER = ("attn_kv", "attn_output_a", "attn_output_b", "attn_q_a", "attn_q_b",
@@ -158,6 +160,16 @@ def _rope_freqs(dim, base, original=0, factor=1.0, beta_fast=32.0, beta_slow=1.0
     return f
 
 
+def _mul(M, X: np.ndarray) -> np.ndarray:
+    """M.mul(X). A matrix kept as plain floats goes a row at a time: several
+    rows at once come out different in the last bit, and what this model
+    keeps is rounded to 4 bits, where a last bit can change the result. (The
+    packed formats give the same bits either way.)"""
+    if M.dense is not None and len(X) > 1:
+        return np.concatenate([M.mul(X[i:i + 1]) for i in range(len(X))], axis=0)
+    return M.mul(X)
+
+
 class Ds41Model:
     """A loaded DeepSeek V4.1, with the surface the engine uses of FastModel."""
 
@@ -188,6 +200,11 @@ class Ds41Model:
         self.device_wanted = device
         self.gpu_note = "DeepSeek V4.1 is not on the GPU yet"
         self.draft_notes: list[str] = []
+        self.draft_note = ""
+        self._drafter = None
+        self._multi = None
+        self._used = [0]
+        self.batch = max(1, int(os.environ.get("REVO_DS_BATCH", PROMPT_BATCH)))
         if n_threads <= 0:
             n_threads = os.cpu_count() or 4
         lib.rc_set_threads(int(n_threads))
@@ -430,6 +447,9 @@ class Ds41Model:
                     self.craw[s] = np.zeros((self.R, self.hd), np.float32)
                     self.cscore[s] = np.zeros((self.R, self.hd), np.float32)
         self.pos = 0
+        self._multi = None
+        if getattr(self, "_drafter", None) is not None:
+            self._drafter.reset()
         self._from = 0                    # the ring is right for positions from here on
         self._ctok: list[int] = []        # tokens, as the n-gram table numbers them
         self._snaps: dict[int, tuple] = {}
@@ -452,6 +472,7 @@ class Ds41Model:
         kept: fewer than n when the keys of the tokens just before n have
         been written over, in which case it goes back to a copy."""
         n = max(0, min(int(n), self.pos))
+        self._multi = None
         if n == self.pos:
             return n
         if max(0, n - self.W) < self._from:
@@ -469,6 +490,8 @@ class Ds41Model:
         self._snaps = {p: v for p, v in self._snaps.items() if p <= n}
         self.pos = n
         del self._ctok[n:]
+        if self._drafter is not None:
+            self._drafter.truncate(n)
         return n
 
     def max_window(self) -> int:
@@ -509,13 +532,6 @@ class Ds41Model:
 
     def load_state(self, path):
         raise Unsupported("saving a conversation is not built for DeepSeek V4.1")
-
-    def can_multi(self) -> bool:
-        return False
-
-    def make_drafter(self, *a, **k):
-        self.draft_notes = ["drafting is not built for DeepSeek V4.1 yet"]
-        return None
 
     def hidden_last(self, token_ids):
         raise Unsupported("DeepSeek V4.1 gives no embeddings here")
@@ -572,7 +588,7 @@ class Ds41Model:
     def _engram(self, y: dict, l: int, h: np.ndarray) -> np.ndarray:
         k = self.eng_layers.index(l)
         e = self.table.get(self._engram_rows(k)).reshape(1, -1)
-        kv = y["e_kv"].mul(e)[0]
+        kv = _mul(y["e_kv"], e)[0]
         key = kv[: self.hc * self.E].reshape(self.hc, self.E)
         value = kv[self.hc * self.E:]
         r = 1.0 / np.sqrt((h * h).mean(-1) + self.eps) / np.sqrt((key * key).mean(-1) + self.eps)
@@ -580,12 +596,12 @@ class Ds41Model:
         g = 1.0 / (1.0 + np.exp(-np.copysign(np.sqrt(np.maximum(np.abs(dot), 1e-6)), dot)))
         return np.ascontiguousarray(h + g[:, None].astype(np.float32) * value[None, :])
 
-    def _compress(self, y: dict, l: int, x: np.ndarray) -> Optional[np.ndarray]:
+    def _compress(self, y: dict, l: int, kv: np.ndarray, gate) -> Optional[np.ndarray]:
+        """kv, gate: this token's rows of the compressor's two matrices."""
         p, ratio = self.pos, self.ratio[l]
-        kv = y["c_kv"].mul(x[None])[0]
         if ratio > 1:
             self.craw[l][p % self.R] = kv
-            self.cscore[l][p % self.R] = y["c_gate"].mul(x[None])[0]
+            self.cscore[l][p % self.R] = gate
             if (p + 1) % ratio:
                 return None
             slots = np.arange(p + 1 - ratio, p + 1) % self.R
@@ -594,7 +610,8 @@ class Ds41Model:
             kv = (self.craw[l][slots] * e / e.sum(0, keepdims=True)).sum(0)
         return self._rms(kv, y["c_norm"])
 
-    def _index(self, y: dict, l: int, x, qr, latent, n_comp: int) -> np.ndarray:
+    def _index(self, y: dict, l: int, iq, iw, latent, n_comp: int) -> np.ndarray:
+        """iq, iw: this token's rows of the indexer's query and weight matrices."""
         p, ratio, src = self.pos, self.ratio[l], y["src"]
         if l in self.kv_src and latent is not None:
             k = self._rms(self.layers[l]["i_k"].mul(latent[None])[0], y["i_knorm"])
@@ -602,10 +619,10 @@ class Ds41Model:
             self._rot(k, p + 1 - ratio, y["freqs"])
             self._round(k, 32, 4)
             self.ik[l][n_comp - 1] = k
-        q = np.ascontiguousarray(y["i_q"].mul(qr[None])[0].reshape(self.ix_nh, self.ix_hd))
+        q = np.ascontiguousarray(iq.reshape(self.ix_nh, self.ix_hd))
         self._rot(q, p, y["freqs"])
         self._round(q, 32, 4)
-        w = y["i_proj"].mul(x[None])[0] * np.float32(self.ix_hd ** -0.5 * self.ix_nh ** -0.5)
+        w = iw * np.float32(self.ix_hd ** -0.5 * self.ix_nh ** -0.5)
         K = self.ik[src][:n_comp]
         score = w @ np.maximum(q @ K.T, 0.0)
         if l == self.cand_src and self.cand_size:
@@ -634,41 +651,66 @@ class Ds41Model:
             return above
         return np.nonzero(score > -np.inf)[0]
 
-    def _attention(self, y: dict, l: int, x: np.ndarray) -> np.ndarray:
-        p, ratio, freqs = self.pos, self.ratio[l], y["freqs"]
+    def _attention(self, y: dict, l: int, X: np.ndarray) -> np.ndarray:
+        """X [B, E]: the tokens at positions pos .. pos+B-1. Each matrix is
+        gone through once for all of them; what a token keeps and looks at
+        is then done token by token, in order, so that a later one sees the
+        keys of the earlier ones."""
+        p0, ratio, freqs, B = self.pos, self.ratio[l], y["freqs"], len(X)
         t0 = time.perf_counter()
-        qr = self._rms(y["attn_q_a"].mul(x[None])[0], y["attn_q_a_norm"])
-        q = np.ascontiguousarray(y["attn_q_b"].mul(qr[None])[0].reshape(self.nh, self.hd))
-        self._rot(q, p, freqs)
-        kv = np.ascontiguousarray(self._rms(y["attn_kv"].mul(x[None])[0], y["attn_kv_a_norm"]))
-        self._rot(kv, p, freqs)
-        self._round(kv, 32, 8)
-        self.win[l, p % self.R] = kv
-        K = self.win[l, np.arange(max(0, p - self.W + 1), p + 1) % self.R]
-        if ratio:
-            src, n_comp = y["src"], (p + 1) // ratio
-            latent = self._compress(y, l, x) if l in self.kv_src else None
-            if l in self.ix_src:
-                t1 = time.perf_counter()
-                self._idx = (self._index(y, l, x, qr, latent, n_comp) if n_comp
-                             else np.zeros(0, np.int64))
-                self.prof["index"] += time.perf_counter() - t1
-            if latent is not None:
-                latent = np.ascontiguousarray(latent)
-                self._rot(latent, p + 1 - ratio, freqs)
-                self._round(latent, 16, 4, scale8=True)
-                self.ckv[l][n_comp - 1] = latent
-            if len(self._idx):
-                K = np.concatenate([K, self.ckv[src][self._idx]], 0)
-        K = np.ascontiguousarray(K, dtype=np.float32)
-        o = np.empty((self.nh, self.hd), np.float32)
-        self.lib.rc_ds_attn(q.ctypes.data, K.ctypes.data, len(K), self.nh, self.hd,
-                            self.hd ** -0.5, y["attn_sinks"].ctypes.data, o.ctypes.data)
-        self._rot(o, p, freqs, inverse=True)
-        self._round(o, 32, 8)
-        o = o.reshape(self.groups, -1)
-        z = np.concatenate([y["out_a"][i].mul(o[i:i + 1])[0] for i in range(self.groups)])
-        out = y["attn_output_b"].mul(z[None])[0]
+        QR = _mul(y["attn_q_a"], X)
+        for i in range(B):
+            QR[i] = self._rms(QR[i], y["attn_q_a_norm"])
+        Q = np.ascontiguousarray(_mul(y["attn_q_b"], QR)).reshape(B, self.nh, self.hd)
+        KV = _mul(y["attn_kv"], X)
+        makes = bool(ratio) and l in self.kv_src
+        CK = _mul(y["c_kv"], X) if makes else None
+        CG = _mul(y["c_gate"], X) if makes and ratio > 1 else None
+        looks = bool(ratio) and l in self.ix_src
+        IQ = _mul(y["i_q"], QR) if looks else None
+        IW = _mul(y["i_proj"], X) if looks else None
+        O = np.empty((B, self.nh, self.hd), np.float32)
+        try:
+            for i in range(B):
+                self.pos = p = p0 + i
+                self._idx, self._cand = self._tok_idx[i], self._tok_cand[i]
+                q = Q[i]
+                self._rot(q, p, freqs)
+                kv = np.ascontiguousarray(self._rms(KV[i], y["attn_kv_a_norm"]))
+                self._rot(kv, p, freqs)
+                self._round(kv, 32, 8)
+                self.win[l, p % self.R] = kv
+                K = self.win[l, np.arange(max(0, p - self.W + 1), p + 1) % self.R]
+                if ratio:
+                    src, n_comp = y["src"], (p + 1) // ratio
+                    latent = (self._compress(y, l, CK[i], CG[i] if CG is not None else None)
+                              if makes else None)
+                    if looks:
+                        t1 = time.perf_counter()
+                        self._idx = (self._index(y, l, IQ[i], IW[i], latent, n_comp)
+                                     if n_comp else np.zeros(0, np.int64))
+                        self.prof["index"] += time.perf_counter() - t1
+                    if latent is not None:
+                        latent = np.ascontiguousarray(latent)
+                        self._rot(latent, p + 1 - ratio, freqs)
+                        self._round(latent, 16, 4, scale8=True)
+                        self.ckv[l][n_comp - 1] = latent
+                    if len(self._idx):
+                        K = np.concatenate([K, self.ckv[src][self._idx]], 0)
+                K = np.ascontiguousarray(K, dtype=np.float32)
+                o = O[i]
+                self.lib.rc_ds_attn(q.ctypes.data, K.ctypes.data, len(K), self.nh, self.hd,
+                                    self.hd ** -0.5, y["attn_sinks"].ctypes.data,
+                                    o.ctypes.data)
+                self._rot(o, p, freqs, inverse=True)
+                self._round(o, 32, 8)
+                self._tok_idx[i], self._tok_cand[i] = self._idx, self._cand
+        finally:
+            self.pos = p0
+        O = O.reshape(B, self.groups, -1)
+        Z = np.concatenate([_mul(y["out_a"][g], np.ascontiguousarray(O[:, g]))
+                            for g in range(self.groups)], axis=1)
+        out = _mul(y["attn_output_b"], np.ascontiguousarray(Z))
         self.prof["attn"] += time.perf_counter() - t0
         return out
 
@@ -691,79 +733,111 @@ class Ds41Model:
         self.lib.rc_xc_want(y["xc"], ex.ctypes.data, len(ex))
         self.prof["ahead"] += time.perf_counter() - t0
 
-    def _moe(self, y: dict, l: int, x: np.ndarray) -> np.ndarray:
+    def _moe(self, y: dict, l: int, X: np.ndarray) -> np.ndarray:
+        """X [B, E]. Each token has its own experts; the shared one is a
+        matrix gone through once for all of them."""
         e = y["exp"]
+        B = len(X)
         t0 = time.perf_counter()
-        idx, sc = self._route(y, x)
-        w = sc[idx].astype(np.float32)
-        if self.w_norm and len(idx) > 1:
-            w = w / (w.sum() + np.float32(1e-20))
-        w = np.ascontiguousarray(w * np.float32(self.w_scale), dtype=np.float32)
-        ex = np.ascontiguousarray(idx, dtype=np.int32)
-        self.last_experts[l] = ex
-        x = np.ascontiguousarray(x, dtype=np.float32)
-        out = np.empty(self.E, np.float32)
-        rc = self.lib.rc_ds_experts(e.t[0], e.p[0], e.t[1], e.p[1], e.t[2], e.p[2],
-                                    y.get("xc"), e.n_expert, e.n_ff, self.E, x.ctypes.data,
-                                    ex.ctypes.data, w.ctypes.data, len(ex),
-                                    self.lim_exp[l], out.ctypes.data)
-        if rc != 0:
-            raise RuntimeError(f"the experts of layer {l} failed: {rc}")
+        X = np.ascontiguousarray(X, dtype=np.float32)
+        out = np.empty((B, self.E), np.float32)
+        for i in range(B):
+            idx, sc = self._route(y, X[i])
+            w = sc[idx].astype(np.float32)
+            if self.w_norm and len(idx) > 1:
+                w = w / (w.sum() + np.float32(1e-20))
+            w = np.ascontiguousarray(w * np.float32(self.w_scale), dtype=np.float32)
+            ex = np.ascontiguousarray(idx, dtype=np.int32)
+            if i == 0:
+                self.last_experts[l] = ex
+            rc = self.lib.rc_ds_experts(e.t[0], e.p[0], e.t[1], e.p[1], e.t[2], e.p[2],
+                                        y.get("xc"), e.n_expert, e.n_ff, self.E,
+                                        X[i].ctypes.data, ex.ctypes.data, w.ctypes.data,
+                                        len(ex), self.lim_exp[l], out[i].ctypes.data)
+            if rc != 0:
+                raise RuntimeError(f"the experts of layer {l} failed: {rc}")
+            self._used[i] += len(ex)
         t1 = time.perf_counter()
         self.prof["experts"] += t1 - t0
         lim = self.lim_sh[l]
-        g = y["ffn_gate_shexp"].mul(x[None])[0]
-        u = y["ffn_up_shexp"].mul(x[None])[0]
+        g = _mul(y["ffn_gate_shexp"], X)
+        u = _mul(y["ffn_up_shexp"], X)
         if lim > 0:
             u = np.clip(u, -lim, lim)
             g = np.minimum(g, lim)
         a = (g / (1.0 + np.exp(-np.clip(g, -60.0, 60.0))) * u).astype(np.float32)
-        out += y["ffn_down_shexp"].mul(a[None])[0]
+        out += _mul(y["ffn_down_shexp"], np.ascontiguousarray(a))
         self.prof["shared"] += time.perf_counter() - t1
-        self.experts_run += len(ex)
         return out
 
     # -- one token ----------------------------------------------------------------
-    def _decode_one(self, token: int, want_logits: bool = True):
-        if self.pos >= self.n_ctx:
+    def _decode(self, tokens: list[int], want: str = "last"):
+        """tokens at positions pos .. pos+B-1, in one pass. want: "last",
+        "all" or "" for which scores to return ([n, n_vocab] or None)."""
+        B, p0 = len(tokens), self.pos
+        if p0 + B > self.n_ctx:
             raise ValueError(f"the window of {self.n_ctx} tokens is full")
         if self.eng_layers:
-            del self._ctok[self.pos:]
-            self._ctok.append(int(self.eng_map[token]))
-        e = self.embd.rows_as_float(np.asarray([token], dtype=np.int64))[0]
-        h = np.ascontiguousarray(np.tile(e, (self.hc, 1)), dtype=np.float32)
-        pre = np.zeros(self.hc, np.float32)
-        pre[0] = 1.0
+            del self._ctok[p0:]
+            self._ctok.extend(int(self.eng_map[t]) for t in tokens)
+        e = self.embd.rows_as_float(np.asarray(tokens, dtype=np.int64))
+        H = np.ascontiguousarray(np.repeat(e[:, None, :], self.hc, axis=1), dtype=np.float32)
+        PRE = np.zeros((B, self.hc), np.float32)
+        PRE[:, 0] = 1.0
+        self._tok_idx = [np.zeros(0, np.int64)] * B
+        self._tok_cand = [None] * B
+        self._used = [0] * B
         self.last_experts = [None] * self.L
         pc = time.perf_counter
+        rng = range(B)
         for l, y in enumerate(self.layers):
             if l in self.eng_layers:
                 t0 = pc()
-                h = self._engram(y, l, h)
+                try:
+                    for i in rng:
+                        self.pos = p0 + i
+                        H[i] = self._engram(y, l, H[i])
+                finally:
+                    self.pos = p0
                 self.prof["engram"] += pc() - t0
             if self.look and y.get("xc"):
-                self._ahead(y, h, pre)
+                for i in rng:
+                    self._ahead(y, H[i], PRE[i])
             t0 = pc()
-            a_pre, a_post, a_comb = self._mix(y, "attn", h)
+            mix = [self._mix(y, "attn", H[i]) for i in rng]
             self.prof["mix"] += pc() - t0
-            x = self._attention(y, l, self._rms(pre @ h, y["attn_norm"]))
-            h = np.ascontiguousarray(a_post[:, None] * x[None, :] + a_comb.T @ h)
+            X = np.stack([self._rms(PRE[i] @ H[i], y["attn_norm"]) for i in rng])
+            A = self._attention(y, l, X)
+            for i in rng:
+                H[i] = mix[i][1][:, None] * A[i][None, :] + mix[i][2].T @ H[i]
             t0 = pc()
-            f_pre, f_post, f_comb = self._mix(y, "ffn", h)
+            fmix = [self._mix(y, "ffn", H[i]) for i in rng]
             self.prof["mix"] += pc() - t0
-            x = self._moe(y, l, self._rms(a_pre @ h, y["ffn_norm"]))
-            h = np.ascontiguousarray(f_post[:, None] * x[None, :] + f_comb.T @ h)
-            pre = f_pre
-        self.pos += 1
+            X = np.stack([self._rms(mix[i][0] @ H[i], y["ffn_norm"]) for i in rng])
+            M = self._moe(y, l, X)
+            for i in rng:
+                H[i] = fmix[i][1][:, None] * M[i][None, :] + fmix[i][2].T @ H[i]
+                PRE[i] = fmix[i][0]
+        self.pos = p0 + B
         self._from = max(self._from, self.pos - self.R)
-        self.tokens_run += 1
-        if not want_logits:
+        self.tokens_run += B
+        self.experts_run += sum(self._used)
+        if not want:
             return None
         t0 = pc()
-        x = self._rms(pre @ h, self.out_norm)
-        logits = self.out.mul(np.ascontiguousarray(x[None]))
+        rows = rng if want == "all" else [B - 1]
+        X = np.stack([self._rms(PRE[i] @ H[i], self.out_norm) for i in rows])
+        logits = _mul(self.out, np.ascontiguousarray(X))
         self.prof["out"] += pc() - t0
         return logits
+
+    def _decode_one(self, token: int, want_logits: bool = True):
+        return self._decode([int(token)], "last" if want_logits else "")
+
+    def _told(self, tokens, at: int) -> None:
+        if self._drafter is not None:
+            for i, t in enumerate(tokens):
+                self._drafter.advance(int(t), at + i, None)
 
     def forward(self, token_ids: list[int], *, all_logits: bool = False,
                 on_progress=None) -> np.ndarray:
@@ -773,21 +847,113 @@ class Ds41Model:
         if self.pos + n > self.n_ctx:
             raise ValueError(f"context full: {self.pos} cached + {n} new "
                              f"exceeds {self.n_ctx}")
+        self._multi = None
+        ids = [int(t) for t in token_ids]
         outs = []
-        for i, tid in enumerate(token_ids):
-            if i == n - BATCH_TAIL and i > 0:
+        # a prompt goes through several tokens to a pass (each matrix is read
+        # once for all of them); its last few one by one, with a copy of the
+        # keys before them, so that going back a little is cheap
+        body = n - BATCH_TAIL if n > BATCH_TAIL else 0
+        step = self.batch if not all_logits else 1
+        i = 0
+        while i < n:
+            if i == body and i > 0:
                 self.snapshot()
-            last = i == n - 1
-            lg = self._decode_one(int(tid), want_logits=all_logits or last)
+            k = min(step, body - i) if i < body else 1
+            last = i + k == n
+            at = self.pos
+            lg = self._decode(ids[i:i + k], "all" if all_logits else "last" if last else "")
+            self._told(ids[i:i + k], at)
             if lg is not None:
                 outs.append(lg)
-            if on_progress and (last or i % 8 == 7):
-                on_progress(i + 1, n)
+            i += k
+            if on_progress:
+                on_progress(i, n)
         if n > 1:
             self.snapshot()
         return np.concatenate(outs, axis=0) if len(outs) > 1 else outs[0]
 
+    # -- several tokens in one pass, the later ones guesses -----------------------
+    def can_multi(self) -> bool:
+        return os.environ.get("REVO_MULTI", "1") != "0"
+
+    def multi_max(self) -> int:
+        return MULTI_MAX if self.can_multi() else 1
+
+    def multi_pending(self) -> int:
+        mp = self._multi
+        return len(mp["tokens"]) - 1 - mp["done"] if mp else 0
+
+    def multi_drop(self) -> None:
+        """Forget the tokens decoded ahead: what they wrote lies past the
+        position and is written again by whatever comes there."""
+        self._multi = None
+
+    def decode_multi(self, tokens: list[int]) -> np.ndarray:
+        """tokens[0] at the current position and the rest after it, in one
+        pass: the scores after each, [len(tokens), n_vocab]. The model is
+        left where forward([tokens[0]]) would leave it; the others are
+        pending (multi_accept / multi_drop)."""
+        tokens = [int(t) for t in tokens]
+        if not self.can_multi() or len(tokens) > self.multi_max():
+            raise ValueError("this many tokens cannot go in one pass")
+        p0, run, used = self.pos, self.tokens_run, self.experts_run
+        rows = self._decode(tokens, "all")
+        self.pos = p0 + 1
+        self.tokens_run, self.experts_run = run + 1, used + self._used[0]
+        self._multi = {"tokens": tokens, "done": 0, "used": list(self._used)}
+        self._told(tokens[:1], p0)
+        return rows
+
+    def multi_accept(self) -> None:
+        mp = self._multi
+        if not mp or mp["done"] + 1 >= len(mp["tokens"]):
+            raise ValueError("no token is pending")
+        j = mp["done"] + 1
+        self._told([mp["tokens"][j]], self.pos)
+        self.pos += 1
+        self.tokens_run += 1
+        self.experts_run += mp["used"][j]
+        mp["done"] = j
+        if j + 1 >= len(mp["tokens"]):
+            self._multi = None
+
+    def make_drafter(self, path=None, draft_model=None, lookup: bool = True,
+                     threads: int = 0):
+        """What guesses tokens ahead for this model: what followed the same
+        tokens earlier in the conversation, then a small model. (Its own
+        draft head is not built.)"""
+        from . import draft
+        self.draft_note, self.draft_notes = "", []
+        if self._drafter is not None:
+            return self._drafter
+        if not self.can_multi():
+            return None
+        parts: list = []
+        if lookup:
+            parts.append(draft.LookupDrafter(self))
+        if draft_model:
+            try:
+                parts.append(draft.small_model_drafter(self, draft_model, threads=threads))
+            except (Unsupported, OSError, KeyError, ValueError, MemoryError) as e:
+                self.draft_notes.append(f"the draft model cannot be used: {e}")
+        self.draft_note = "; ".join(self.draft_notes)
+        if not parts:
+            return None
+        self._drafter = parts[0] if len(parts) == 1 else draft.ChainDrafter(parts)
+        return self._drafter
+
+    def attach_drafter(self, d) -> None:
+        self._multi = None
+        self._drafter = d
+
     def close(self) -> None:
+        d, self._drafter = getattr(self, "_drafter", None), None
+        if d is not None:
+            try:
+                d.close()
+            except Exception:
+                pass
         for x in getattr(self, "_xc", []):
             self.lib.rc_xc_free(x)
         self._xc = []
