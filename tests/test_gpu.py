@@ -310,6 +310,10 @@ def test_auto_takes_the_gpu_and_a_model_too_big_for_shared_memory_stays(tmp_path
     from revo.native.fast import FastModel
     assert gpu.choose("auto")["name"] == gpu.choose("gpu")["name"]
     path = _build(tmp_path, np.random.default_rng(9))
+    import psutil
+    real = psutil.virtual_memory       # the test is not about what is free today
+    monkeypatch.setattr("psutil.virtual_memory", lambda: type(
+        "V", (), {**real()._asdict(), "available": 8 << 30})())
     m = FastModel(path, n_ctx=64, n_threads=2, device="auto")
     try:
         assert m.on_gpu, m.gpu_note

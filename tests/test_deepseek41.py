@@ -39,7 +39,7 @@ EPS = 1e-20
 Q8 = gguf.GGMLQuantizationType.Q8_0
 
 
-def _build(tmp_path, rng, quantised=False, leave_out=""):
+def _build(tmp_path, rng, quantised=False, leave_out="", table_apart=False):
     offs = [int(x) for x in np.cumsum([0] + PRIMES[:-1])]
     mult = [int(x) * 2 + 1 for x in rng.integers(1, 1 << 28, size=len(ENG) * NGRAM)]
     tmap = [int(x) for x in rng.integers(0, CVOCAB, size=V)]
@@ -92,7 +92,16 @@ def _build(tmp_path, rng, quantised=False, leave_out=""):
     mat("token_embd.weight", V, E, s=1.0)
     mat("output.weight", V, E)
     vec("output_norm.weight", E)
-    mat(ds41.TABLE, sum(PRIMES), EDIM, s=1.0)
+    if table_apart:
+        # cut-down builds publish the table as a file of its own
+        table = (rng.standard_normal((sum(PRIMES), EDIM))).astype(np.float32)
+        W[ds41.TABLE] = table.astype(np.float64)
+        t = Writer("deepseek41")
+        t.set(block_count=L, split__count=6)
+        t.raw_mat(ds41.TABLE, table)
+        t.write(tmp_path / "DS-Engram-F32.gguf", V)
+    else:
+        mat(ds41.TABLE, sum(PRIMES), EDIM, s=1.0)
     for l in range(L):
         p = f"blk.{l}."
         mat(p + "attn_q_a.weight", QR, E)
@@ -100,7 +109,12 @@ def _build(tmp_path, rng, quantised=False, leave_out=""):
         mat(p + "attn_q_b.weight", NH * HD, QR, s=4.0 / np.sqrt(QR))
         mat(p + "attn_kv.weight", HD, E)
         vec(p + "attn_kv_a_norm.weight", HD)
-        mat(p + "attn_output_a.weight", GROUPS * ORANK, NH * HD // GROUPS)
+        if table_apart:                 # and store this one as a stack
+            mat(p + "attn_output_a.weight", GROUPS, ORANK, NH * HD // GROUPS)
+            W[p + "attn_output_a.weight"] = W[p + "attn_output_a.weight"].reshape(
+                GROUPS * ORANK, NH * HD // GROUPS)
+        else:
+            mat(p + "attn_output_a.weight", GROUPS * ORANK, NH * HD // GROUPS)
         mat(p + "attn_output_b.weight", E, GROUPS * ORANK)
         vec(p + "attn_sinks.weight", NH, around=0.0, s=1.0)
         vec(p + "attn_norm.weight", E)
@@ -250,6 +264,56 @@ def test_experts_read_from_the_drive_give_the_same_scores(tmp_path, monkeypatch)
     # reference here; the float32 file above is held to it throughout.
     err = _err(ram.astype(np.float64), want)
     assert err[0] < 5e-2, err
+
+
+def test_the_table_can_be_a_file_of_its_own(tmp_path, monkeypatch):
+    """The cut-down builds: the model in one file, the n-gram table in
+    another beside it (or named by REVO_PLE), a matrix stored as a stack."""
+    rng = np.random.default_rng(23)
+    path, W, cfg = _build(tmp_path, rng, table_apart=True)
+    assert can_run(path) == (True, ""), can_run(path)
+    tokens = [int(t) for t in rng.integers(0, V, size=24)]
+    want, _ = _reference(W, cfg, tokens)
+    for drive in ("0", "1"):             # in memory, and read from the drive
+        monkeypatch.setenv("REVO_EXPERT_CACHE", drive)
+        m = load_model(path, n_ctx=256)
+        try:
+            got = np.stack([m.forward([t])[0] for t in tokens]).astype(np.float64)
+            assert np.median(_err(got, want)) < 1e-4
+        finally:
+            m.close()
+    monkeypatch.delenv("REVO_EXPERT_CACHE")
+
+    # moved away, the model says what is missing; named, it is found again
+    away = tmp_path / "elsewhere"
+    away.mkdir()
+    table = away / "table.gguf"
+    (tmp_path / "DS-Engram-F32.gguf").replace(table)
+    ok, why = can_run(path)
+    assert not ok and "table" in why
+    monkeypatch.setenv("REVO_PLE", str(table))
+    assert can_run(path) == (True, "")
+    # a file that is not the table is passed over
+    monkeypatch.setenv("REVO_PLE", str(path))
+    assert not can_run(path)[0]
+
+
+def test_the_hub_fetches_the_table_with_the_model(monkeypatch):
+    from revo import hub
+    tree = [
+        {"path": "CodeSmith-DeepSeek-V4.1-Flash-1214-280B-A16B-63.5GB-IQ1_M.gguf",
+         "size": 63_523_932_416},
+        {"path": "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf", "size": 110_595_290_720},
+        {"path": "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf", "size": 972_208_096},
+    ]
+    monkeypatch.setattr(hub, "fetch_tree", lambda *a, **k: tree)
+    files = hub.list_ggufs("someone/CodeSmith")
+    assert [f.quant for f in files] == ["iq1_m"]
+    f = files[0]
+    assert f.shards == [tree[0]["path"], tree[1]["path"]] and f.path == tree[0]["path"]
+    assert f.size == tree[0]["size"] + tree[1]["size"] and f.table_size == tree[1]["size"]
+    assert not hub.is_table("DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00005-of-00005.gguf")
+    assert not hub.is_table("Simple-7B-Q4_K_M.gguf")
 
 
 def test_a_file_with_a_part_missing_is_refused(tmp_path):

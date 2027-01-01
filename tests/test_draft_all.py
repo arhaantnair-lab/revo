@@ -820,6 +820,7 @@ def test_the_default_draft_model_is_used_only_when_present_and_it_fits(tmp_path,
     big = M.resolve("qwen3.5-35b-a3b")
     cfg = Config()
     monkeypatch.setattr(hub, "find_local_spec", lambda s, quant="": None)
+    monkeypatch.setattr(draft, "_free_gb", lambda: 8.0)    # not this machine's, today
     p, why = draft.find_draft_model(cfg, spec=big)
     assert p is None and "revo pull qwen3.5-4b" in why
     f = tmp_path / "small.gguf"

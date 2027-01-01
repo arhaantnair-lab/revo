@@ -233,6 +233,35 @@ class GGUFFile:
             self.paths.append(part)
             self._load(part)
 
+    def add_file(self, path: str | Path, want: str) -> bool:
+        """Take the tensor `want` from another GGUF file, when it is there.
+
+        Some models are published with one tensor in a file of its own, to be
+        named beside the model. That file's metadata is not used, and a tensor
+        this model already has is not replaced. False, with nothing changed,
+        when the file does not hold `want` or is not a GGUF file."""
+        path = Path(path)
+        mine = dict(self.tensors)
+        n = len(self._parts)
+        try:
+            self._load(path)
+        except (OSError, ValueError, struct.error, IndexError):
+            self.tensors = mine
+            del self._parts[n:]
+            return False
+        got = self.tensors.get(want)
+        f, mm, _ = self._parts[n]
+        if got is None or want in mine:
+            self.tensors = mine
+            del self._parts[n:]
+            mm.close()
+            f.close()
+            return False
+        self.tensors = mine
+        self.tensors[want] = got
+        self.paths.append(path)
+        return True
+
     def _load(self, path: Optional[Path] = None) -> None:
         first = path is None
         path = self.path if first else path

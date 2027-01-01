@@ -19,6 +19,7 @@ class Entry:
     family: str
     note: str = ""
     drafter: str = ""        # the alias of the small model that drafts for it
+    table_gb: float = 0.0    # a lookup table among its files that stays on the drive
 
     @property
     def is_moe(self) -> bool:
@@ -56,7 +57,18 @@ CATALOG: tuple[Entry, ...] = (
           15.0, "DeepSeek", "the 1214 release; 384 experts, 6 per token, and a "
           "197B-row-lookup table that stays on the drive (110 GB or more on "
           "top of the model's own files); text only here",
-          drafter="deepseek-distill-9b"),
+          drafter="deepseek-distill-9b", table_gb=110.6),
+    Entry("deepseek-coder", "MouseWurX/CodeSmith-DeepSeek-V4.1-Flash-1214-280B-A16B",
+          280.0, 15.0, "DeepSeek", "DeepSeek V4.1 Flash 1214 cut to the 192 experts "
+          "a layer it uses most for code (of 384): 63.5 GB, and the same 110 GB "
+          "table on the drive. Its makers measured it level with the whole model "
+          "on 90 coding jobs; chat and general knowledge lose more",
+          drafter="deepseek-distill-9b", table_gb=110.6),
+    Entry("deepseek-coder-128", "NeXtagG/DeepSeek-V4.1-Flash-1214-E128-Code-GGUF",
+          190.0, 15.0, "DeepSeek", "the same model cut to 128 experts a layer: "
+          "51 GB and the table. Smaller and faster, but its maker reports "
+          "general knowledge badly damaged: code only, and check its answers",
+          drafter="deepseek-distill-9b", table_gb=110.6),
     Entry("deepseek-distill-9b",
           "Jackrong/DeepSeek-V4.1-Flash-1017-Distill-Qwen-9B-GGUF", 9.0, 9.0,
           "DeepSeek", "a Qwen3.5 9B taught by DeepSeek V4.1 Flash: drafts for "

@@ -72,8 +72,41 @@ def _ints(v) -> list[int]:
     return [int(x) for x in (v or [])]
 
 
+def attach_table(g) -> bool:
+    """Some builds keep the n-gram table in a file of its own beside the
+    model ("...-Engram-IQ4_NL.gguf", or the last file of the full model's
+    set, which is the same table). Find it: REVO_PLE names it, else any other
+    GGUF file in the model's folder that holds it."""
+    if g.has(TABLE):
+        return True
+    if not _ints(g.kv("ple.layers")):
+        return False
+    rows = sum(_ints(g.kv("ple.head_vocab_sizes")))
+
+    def fits(p) -> bool:
+        if not g.add_file(p, TABLE):
+            return False
+        if rows and int(g.info(TABLE).shape[0]) != rows:
+            del g.tensors[TABLE]         # a table for another model
+            return False
+        return True
+
+    named = os.environ.get("REVO_PLE", "")
+    if named and fits(Path(named)):
+        return True
+    mine = {str(p.resolve()) for p in g.paths}
+    try:
+        others = [p for p in g.path.parent.glob("*.gguf") if str(p.resolve()) not in mine]
+        others.sort(key=lambda p: (not re.search(r"engram|ple|table", p.name, re.I),
+                                   -p.stat().st_size))
+    except OSError:
+        others = []
+    return any(fits(p) for p in others)
+
+
 def why_not(g) -> str:
     """Why this file cannot be run ("" when it can): header only."""
+    attach_table(g)
     for k in _KEYS:
         if g.kv(k) is None:
             return f"the file does not say its {k}"
@@ -128,7 +161,8 @@ def why_not(g) -> str:
     eng = _ints(g.kv("ple.layers"))
     if eng:
         if not g.has(TABLE):
-            return "the n-gram table is missing (it is the last of the model's files)"
+            return ("the n-gram table is missing: it is the last of the model's files, "
+                    "or a file of its own (...Engram....gguf) to put in the same folder")
         n, heads = int(g.kv("ple.ngram_size", 0) or 0), int(g.kv("ple.heads_per_ngram", 0) or 0)
         per = (n - 1) * heads
         if len(_ints(g.kv("ple.layer_multipliers"))) != len(eng) * n or \

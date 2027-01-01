@@ -904,9 +904,27 @@ times a pass of one (the laptop's speed was moving during the run), so a
 drafter that is always right gives 1.2x to 1.9x, and a real one less. Each
 token still runs its own experts; only the attention matrices are shared.
 
-**Cut-down DeepSeek builds** (half the experts, 92 GB) are published for
-the earlier 1017 release only, in a layout this engine does not read yet
-(another n-gram part, no table file); for 1214 there are none as GGUF.
+**Cut-down DeepSeek builds.** Others have removed the experts that code
+does not use from the 1214 release, without re-rounding what is kept. Two
+are in the catalogue, both with the 9B drafter offered beside them:
+
+| name | experts a layer | model | experts | what its maker reports |
+|---|---|---|---|---|
+| `deepseek-coder` | 192 of 384 | 63.5 GB | 53.5 GiB | 51 of 90 coding jobs against 49 for the whole model at the same rounding, one try each (too few to tell them apart); chat loses more |
+| `deepseek-coder-128` | 128 of 384 | 51.4 GB | 41.0 GiB | code only: general knowledge is badly damaged |
+
+Both also need the 110.6 GB n-gram table on the drive, which is never in
+memory; `revo pull` fetches it with the model. `deepseek-coder` keeps the
+table in a file of its own beside the model: it is found there, or where
+`REVO_PLE` says. Both headers were read and are accepted; neither file has
+been run here (the laptop has 16 GB and 39 GB of drive free).
+
+On a 32 GB Mac about 22 GB is left for experts once the 6 GB that every
+token uses is in memory: 41% of `deepseek-coder`'s experts against 17% of
+the whole model's, and more than half of `deepseek-coder-128`'s. How many
+of a token's 240 experts are then already in memory, and so the speed, has
+not been measured. The builds published for the earlier 1017 release are in
+another layout (another n-gram part, no table file) that is not read.
 
 **Mistral 5 Nano and DeepSeek V4.1 Flash on a 32 GB Mac.** Not measured:
 nothing here has been run on a Mac. What the sizes say:

@@ -72,6 +72,18 @@ def is_draft_head(path: str) -> bool:
     return bool(_DRAFT_RE.match(parts[-1]))
 
 
+# DeepSeek V4.1's n-gram table ("engram") is 110 GB or more and is read from
+# the drive a few rows at a time. Cut-down builds publish it as a file of its
+# own beside the model. It is not a model and not a quant of one: it is
+# downloaded with whichever file is chosen.
+_TABLE_RE = re.compile(r"(^|[-_.])(engram|ple)([-_.]|$)", re.IGNORECASE)
+
+
+def is_table(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    return bool(_TABLE_RE.search(name)) and not is_draft_head(path)
+
+
 def shard_group(path: str) -> str:
     """Key that identifies one model, so shards collapse but nothing else does.
 
@@ -99,6 +111,8 @@ class GGUFFile:
     size: int                 # bytes (total across shards for a shard set)
     quant: str                # normalised, e.g. "ud-iq3_xxs"
     shards: list[str] = None  # all files if split
+    table: str = ""           # a lookup table in a file of its own, if any
+    table_size: int = 0       # its bytes (counted in `size`, never in memory)
 
     def __post_init__(self):
         if self.shards is None:
@@ -285,6 +299,8 @@ def list_ggufs(repo: str, refresh: bool = False,
               if str(f.get("path", "")).lower().endswith(".gguf")
               and not is_projector(str(f.get("path", "")))
               and not is_draft_head(str(f.get("path", "")))]
+    tables = [f for f in usable if is_table(str(f.get("path", "")))]
+    usable = [f for f in usable if f not in tables]
     v = (variant or "").lower()
     if v and any(v in str(f.get("path", "")).lower() for f in usable):
         usable = [f for f in usable if v in str(f.get("path", "")).lower()]
@@ -308,6 +324,12 @@ def list_ggufs(repo: str, refresh: bool = False,
         paths = sorted(g["paths"])
         cand = GGUFFile(repo=repo, path=paths[0], size=g["size"],
                         quant=g["quant"], shards=paths)
+        if tables:
+            t = max(tables, key=lambda f: int(f.get("size") or (f.get("lfs") or {}).get("size") or 0))
+            cand.table = str(t.get("path", ""))
+            cand.table_size = int(t.get("size") or (t.get("lfs") or {}).get("size") or 0)
+            cand.shards = paths + [cand.table]
+            cand.size += cand.table_size
         cur = best.get(cand.quant)
         if cur is None or cand.size > cur.size:
             best[cand.quant] = cand
@@ -527,7 +549,7 @@ def find_local(repo: str, quant: str = "",
         rel = p.relative_to(base).as_posix()
         if is_draft_head(rel) != draft_head:
             continue
-        if is_projector(rel):
+        if is_projector(rel) or is_table(rel):
             continue
         q = parse_quant(p.name)
         if quant and q != quant.lower():
@@ -554,8 +576,11 @@ def installed() -> list[tuple[str, str, Path, float]]:
             continue
         if is_draft_head(p.relative_to(base).as_posix()):
             continue                      # a model's draft head is not a model
+        if is_table(p.name):
+            continue                      # nor is its lookup table
         q = parse_quant(p.name) or "?"
         size = p.stat().st_size
+        size += sum(s.stat().st_size for s in p.parent.glob("*.gguf") if is_table(s.name))
         if m:
             for s in p.parent.glob("*.gguf"):
                 if s != p and _SHARD_RE.search(s.name):

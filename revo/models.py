@@ -59,6 +59,7 @@ class ModelSpec:
     # excluded would rule out the whole generation.
     vision_optional: bool = False
     draft_repo: str = ""        # MTP head for speculative decoding, if any
+    table_gb: float = 0.0       # a lookup table in its files that is never in memory
     arch: str = "qwen3"         # GGUF architecture id (general.architecture)
     disk_only_gb: float = 0.0   # part of every file that is only ever read from
                                 # the drive a few rows at a time, so needs no RAM
@@ -1064,17 +1065,23 @@ def _candidate_quants(spec: ModelSpec, pool_gb: float, want: str,
                       offline: bool, warnings: list) -> list:
     from . import hub
     files = available_quants(spec, offline=offline)
+
+    def gb(f) -> float:
+        # what can be in memory: a lookup table read from the drive is not
+        t = getattr(f, "table_size", 0) / 1e9 or getattr(spec, "table_gb", 0.0)
+        return f.size_gb - t if f.size_gb > t * 1.2 else f.size_gb
+
     if files:
         if want:
             f = hub.best_fit(files, 1e9, want=want)
             if f:
-                return [(f.quant, f.size_gb, f)]
+                return [(f.quant, gb(f), f)]
             warnings.append(f"{want} is not published for {spec.repo}; auto-selecting")
         pool = [f for f in files if f.quant not in hub.SERVING_EXCLUDED]
-        cands = [(f.quant, f.size_gb, f) for f in pool if f.size_gb <= pool_gb * 1.35]
+        cands = [(f.quant, gb(f), f) for f in pool if gb(f) <= pool_gb * 1.35]
         if not cands and pool:
             sm = min(pool, key=lambda x: x.size)
-            cands = [(sm.quant, sm.size_gb, sm)]
+            cands = [(sm.quant, gb(sm), sm)]
         return cands
     if want:
         return [(want.lower(), spec.size_gb(want), None)]
@@ -1355,6 +1362,14 @@ def _pick_draft(hw: HW, spec: ModelSpec, chosen, pool_gb: float, prefer: str,
                 and m.kind in ("chat", "draft") and not m.is_moe
                 and not m.experimental and not m.custom
                 and m.params_b <= spec.active_b * 0.25]
+    from . import catalog
+    named = catalog.find(getattr(catalog.find(spec.alias), "drafter", "") or "")
+    if named is not None and not siblings:
+        return None, "q4_k_m", (
+            f"a small model is named to draft for it: {named.alias} "
+            f"(about {named.params_b * 5.1 / 8:.1f} GB at 4 bits, offered by revo pull). "
+            f"It writes ahead and this model checks several of its tokens in one "
+            f"pass; its memory comes out of what the experts would have")
     if not siblings:
         return None, "q4_k_m", (
             f"no draft model: nothing small enough shares {spec.family}'s "
@@ -1612,6 +1627,7 @@ def spec_from_repo(repo: str) -> ModelSpec:
         spec.alias = entry.alias
         spec.params_b, spec.active_b = entry.params_b, entry.active_b
         spec.notes = entry.note
+        spec.table_gb = entry.table_gb
     return register_custom(spec)
 
 
