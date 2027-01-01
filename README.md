@@ -821,6 +821,15 @@ an expert step of its own) gave 15-25% with bit-identical scores. A cool
 laptop has not been measured; the estimate for it is 11-14 tok/s in RAM
 and 6-10 with the real file on 16 GB, depending on how often a token's
 experts are already in memory, which only the real weights can show.
+**What this laptop can do with it.** Its matrices alone, timed on arrays
+of the smallest file's sizes and formats with the processor at full clock
+(4.1B values of attention, shared expert and vocabulary head and 1.8B of
+experts a token): 75 ms, so 13 tok/s is the most the matrices allow with
+every expert in memory and nothing else counted. The size picker and
+`revo plan` now give a range for a file larger than memory instead of 0:
+3-7 tok/s for the 27 GB file and 2-4 for the 41 GB one (which ran here at
+3), slower the larger the file, because fewer of its experts fit. 10 tok/s
+has not been reached and no run of the 27 GB file has been timed.
 Not done for it: the part that picks which earlier tokens to look at (the
 window is held to 2,048 tokens, inside which it is not needed), reading a
 prompt a layer at a time, and the GPU.

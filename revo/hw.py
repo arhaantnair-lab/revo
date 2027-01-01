@@ -732,6 +732,11 @@ def detect(refresh: bool = False) -> HW:
     if not refresh:
         cached = _load_hw()
         if cached is not None:
+            if not cached.nvme and sys.platform == "win32":
+                # a probe that failed once must not mark the drive slow for good
+                _disk(cached)
+                if cached.nvme:
+                    _save_hw(cached)
             _CACHE = _refresh_volatile(cached)
             return _CACHE
 

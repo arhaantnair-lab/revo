@@ -490,6 +490,7 @@ class Plan:
     kv_gb: float = 0.0
     total_gb: float = 0.0
     predicted_tps: float = 0.0
+    predicted_tps_max: float = 0.0   # experts from the drive: when every pick is in memory
     efficiency: float = 0.65
     warnings: list[str] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)
@@ -530,8 +531,13 @@ class Plan:
             ptb = pl.per_token_vram_gb + pl.per_token_ram_gb + pl.per_token_disk_gb
             out.append(f"per token    {ptb*1000:.0f} MB read "
                        f"({self.model.sparsity:.0%} of weights)")
-        out.append(f"predicted    ~{self.predicted_tps:.0f} tok/s decode "
-                   f"(bandwidth-bound, {self.efficiency:.0%} of peak)")
+        if self.predicted_tps_max > 0:
+            out.append(f"predicted    {self.predicted_tps:.0f} to "
+                       f"{self.predicted_tps_max:.0f} tok/s decode (experts partly "
+                       f"from the drive)")
+        else:
+            out.append(f"predicted    ~{self.predicted_tps:.0f} tok/s decode "
+                       f"(bandwidth-bound, {self.efficiency:.0%} of peak)")
         if self.model.thinking == "always":
             out.append(f"             reasoning model: expect ~3x more tokens per answer, "
                        f"so ~{self.predicted_tps/3:.0f} tok/s of visible output")
@@ -834,6 +840,39 @@ def _predict_tps(hw: HW, spec: ModelSpec, pl: Placement, quant: str) -> tuple:
     if t <= 0:
         return 0.0, eff
     return (1.0 / t) * eff, eff
+
+
+# Measured with the expert slots, on the i5-12450H (68.3 GB/s peak), cool, on
+# charge: Qwen3.5-35B-A3B at 17.0 tok/s reading 1.6 GB a token, 27 GB/s.
+SLOTS_EFF_CPU = 0.40
+
+
+def _slots_tps(hw: HW, spec: ModelSpec, size_gb: float, budget_gb: float) -> tuple:
+    """(slowest, fastest, share of experts in memory) for a model of experts
+    larger than memory, run the way the engine runs it: what every token uses
+    stays in memory, what is left of the budget holds experts, and the others
+    are read from the drive when a token picks them. Slowest: tokens pick
+    evenly among the experts. Fastest: every pick is already in memory. Real
+    text falls between, nearer the top the more it repeats itself."""
+    ef = _expert_fraction(spec)
+    # what every token uses is kept at more bits than the experts: about
+    # three times the file's average in the files read so far (5.5 bits in a
+    # 2-bit file, 16 in the largest)
+    bpw = size_gb * 8 / max(spec.params_b, 1e-9)
+    dense_gb = min(spec.params_b * (1 - ef) * min(16.0, max(5.5, 2.8 * bpw)) / 8,
+                   0.4 * size_gb)
+    expert_gb = size_gb - dense_gb
+    tok_exp = expert_gb * spec.n_experts_used / max(1, spec.n_experts)
+    share = min(1.0, max(0.0, budget_gb - dense_gb - 1.0) / max(expert_gb, 1e-9))
+    pl = Placement(ram_gb=min(size_gb, budget_gb), per_token_ram_gb=dense_gb + tok_exp)
+    eff = _efficiency(hw, spec, pl)
+    if not hw.apple_silicon and not (hw.compute_gpus and not hw.compute_gpus[0].shared_memory):
+        eff = max(eff, SLOTS_EFF_CPU)
+    bw = (hw.bandwidth_gbs or 20.0) * eff
+    t_mem = (dense_gb + tok_exp) / bw
+    disk_bw = 2.2 if hw.nvme else 0.12
+    slow = 1.0 / (t_mem + tok_exp * (1.0 - share) / disk_bw)
+    return slow, 1.0 / t_mem, share
 
 
 def _efficiency(hw: HW, spec: ModelSpec, pl: Placement) -> float:
@@ -1163,6 +1202,15 @@ def plan(hw: HW, model: str = "", quant: str = "", ctx: int = 0,
     place = chosen.place
     kv_gb = spec.kv_gb(chosen.ctx, chosen.kq, chosen.vq)
     reasons.extend(place.notes)
+    tps_max = 0.0
+    if spec.is_moe and spec.n_experts and place.disk_gb > 0.05:
+        lo, hi, share = _slots_tps(hw, spec, chosen.size_gb, ram_budget_gb)
+        chosen.tps, tps_max = lo, hi
+        reasons.append(
+            f"{share:.0%} of its experts fit in memory beside what every token "
+            f"uses. {lo:.0f} tok/s if tokens picked experts evenly, {hi:.0f} if "
+            f"every pick were already in memory; real text falls between. A "
+            f"smaller file or more free memory raises the share")
 
     if chosen.gguf is not None and getattr(chosen.gguf, "is_ud", False):
         reasons.append(
@@ -1252,7 +1300,7 @@ def plan(hw: HW, model: str = "", quant: str = "", ctx: int = 0,
         mlock=mlock, no_mmap=False, backend=hw.backend, draft=draft,
         draft_quant=draft_quant,
         weights_gb=chosen.size_gb, kv_gb=kv_gb, total_gb=total_gb,
-        predicted_tps=chosen.tps, efficiency=chosen.eff,
+        predicted_tps=chosen.tps, predicted_tps_max=tps_max, efficiency=chosen.eff,
         warnings=warnings, reasons=reasons,
     )
     p.placement = place

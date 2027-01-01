@@ -1485,7 +1485,9 @@ def _hub_rows_for(spec, hw, free_gb: float, ram_gb: float,
     for n, f in enumerate(files, 1):
         local = hub.find_local(f.repo, f.quant)
         try:
-            tps = f"{M.plan(hw, model=spec.alias, quant=f.quant).predicted_tps:.0f}"
+            p_ = M.plan(hw, model=spec.alias, quant=f.quant)
+            tps = f"{p_.predicted_tps:.0f}" + (
+                f"-{p_.predicted_tps_max:.0f}" if p_.predicted_tps_max > 0 else "")
         except Exception:
             tps = "?"
         need = f.size_gb + 0.7

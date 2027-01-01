@@ -411,3 +411,18 @@ def test_guessed_tokens_go_through_in_one_pass(tmp_path, monkeypatch):
             assert 0 < st["accepted"] < st["proposed"]
     finally:
         a.close(); b.close()
+
+
+def test_a_model_larger_than_memory_gets_a_range_not_a_zero():
+    """Experts partly from the drive: the plan says the slowest and the
+    fastest it can be, and a smaller file is faster at both ends."""
+    from revo import hw as H, models as M
+    hw = H.HW(ram_mb=16384, ram_available_mb=14000, nvme=True, bandwidth_gbs=68.3)
+    spec = M.ModelSpec("big", "x/y", 95.2, 6.7, 40, n_experts=512, n_experts_used=10)
+    lo, hi, share = M._slots_tps(hw, spec, 26.8, 14.0)
+    lo2, hi2, share2 = M._slots_tps(hw, spec, 41.4, 14.0)
+    assert 0 < lo < hi and 0 < share < 1
+    assert lo2 < lo and hi2 < hi and share2 < share
+    # all of it in memory: the two ends meet
+    a, b, s = M._slots_tps(hw, spec, 26.8, 64.0)
+    assert s == 1.0 and abs(a - b) < 1e-9
