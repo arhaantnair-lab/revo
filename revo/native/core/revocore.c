@@ -33,6 +33,7 @@
 #endif
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <math.h>
 #include <time.h>
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__) && !defined(RC_PORTABLE)
@@ -3604,9 +3605,30 @@ RC_API void rc_xc_stats(const void *p, uint64_t *hits, uint64_t *misses) {
     *hits = x ? x->hits : 0; *misses = x ? x->misses : 0;
 }
 
+/* Measuring only. REVO_XC_TRACE=<file>: every request for experts is written
+ * there (which cache, how many, which experts), so that ways of choosing what
+ * to keep can be compared on what a real model asked for. */
+static FILE *g_xc_trace = NULL;
+static int g_xc_trace_on = -1;
+static void xc_trace(const rc_xc *x, const int32_t *ex, int k) {
+    if (g_xc_trace_on < 0) {
+        const char *p = getenv("REVO_XC_TRACE");
+        g_xc_trace = p && *p ? fopen(p, "wb") : NULL;
+        g_xc_trace_on = g_xc_trace != NULL;
+    }
+    if (!g_xc_trace_on) return;
+    const int64_t id = (int64_t)(intptr_t)x->slot_of;
+    const int32_t kk = k;
+    fwrite(&id, sizeof id, 1, g_xc_trace);
+    fwrite(&kk, sizeof kk, 1, g_xc_trace);
+    fwrite(ex, sizeof(int32_t), (size_t)k, g_xc_trace);
+    fflush(g_xc_trace);
+}
+
 /* Make sure the k experts in ex are held; write their slots to sx. */
 static int xc_get(rc_xc *x, const int32_t *ex, int k, int32_t *sx) {
     if (k > x->slots || k > 64) return -5;
+    xc_trace(x, ex, k);
     int32_t need[64], nslot[64];
     int n_need = 0, waiting = 0, rc = 0;
     const int locked = xio_ready == 1;
