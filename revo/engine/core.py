@@ -561,6 +561,8 @@ class CoreEngine(Engine):
             await asyncio.to_thread(power.full_speed)
         await asyncio.to_thread(self.sweep_file_ctx)
         self.model = await asyncio.to_thread(load)
+        if hasattr(self.model, "head_build"):
+            await asyncio.to_thread(self.model.head_build)
         self._load_seconds = time.time() - t0
         self._template = self._build_template()
         await asyncio.to_thread(self._warm_experts)
@@ -1235,6 +1237,9 @@ class CoreEngine(Engine):
                     hot0 = self.guard.paused_seconds
                     put("read", {"seconds": t_read, "reused": reused})
 
+                    # from here on only the sampler looks at the scores
+                    if hasattr(self.model, "head_for"):
+                        self.model.head_for(sampler)
                     t0 = time.perf_counter()
                     shown = 0
                     raw = bytearray()       # the reply's bytes so far
@@ -1285,6 +1290,8 @@ class CoreEngine(Engine):
                 except Exception as e:
                     put("error", e)
                 finally:
+                    if hasattr(self.model, "head_for"):
+                        self.model.head_for(None)
                     if spec is not None:
                         spec.finish()
                         for k, v in spec.stats().items():

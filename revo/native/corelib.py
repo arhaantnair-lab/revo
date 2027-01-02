@@ -109,7 +109,7 @@ class RcModel(ctypes.Structure):
                 ("dv", ctypes.c_int32), ("n_rep", ctypes.c_int32),
                 ("bias_logit", ctypes.c_int32), ("pad7", ctypes.c_int32),
                 ("relu_clamp", ctypes.c_float), ("decay_min", ctypes.c_float),
-                ("head_read", _P), ("hout", _P)]
+                ("head_read", _P), ("hout", _P), ("head", _P)]
 
 
 _lib: Optional[ctypes.CDLL] = None
@@ -159,7 +159,7 @@ def variant() -> str:
 def _source_hash() -> str:
     h = hashlib.sha1()
     for name in ("revocore.c", "tables.h", "portable.h", "iq1.h", "neon.h",
-                 "selfcheck.h"):
+                 "selfcheck.h", "head.h"):
         h.update((SRC_DIR / name).read_bytes())
     h.update(os.environ.get("REVO_CORE_CFLAGS", "").encode())
     return h.hexdigest()[:12]
@@ -342,6 +342,12 @@ def load() -> Optional[ctypes.CDLL]:
     lib.rc_pool_yield.argtypes = [i32]; lib.rc_pool_yield.restype = None
     if os.environ.get("REVO_POOL_YIELD", "") == "0":
         lib.rc_pool_yield(0)
+    i64 = ctypes.c_int64
+    lib.rc_head_new.argtypes = [i32, vp, i64, i64]; lib.rc_head_new.restype = vp
+    lib.rc_head_free.argtypes = [vp]; lib.rc_head_free.restype = None
+    lib.rc_head_want.argtypes = [vp, i32, vp, i32, i32]; lib.rc_head_want.restype = None
+    lib.rc_head_stats.argtypes = [vp, vp]; lib.rc_head_stats.restype = None
+    lib.rc_head_mul.argtypes = [vp, i32, vp, i64, i64, vp, vp]; lib.rc_head_mul.restype = i32
     lib.rc_xc_open.argtypes = [ctypes.c_char_p]; lib.rc_xc_open.restype = i32
     lib.rc_xc_new.argtypes = [i32, i32, vp, vp, vp]; lib.rc_xc_new.restype = vp
     lib.rc_xc_warm.argtypes = [vp, vp, i32, vp]; lib.rc_xc_warm.restype = i32

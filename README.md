@@ -1040,6 +1040,40 @@ and fixes it, instead of reporting the file as done. It checks that code is
 well-formed and its imports exist, not that it does what was asked.
 `REVO_CHECK=0` turns it off.
 
+### The vocabulary head, without computing all of it
+
+The last matrix of a model scores every word it knows (248,320 for Qwen3.5,
+262,144 for Mistral 5 Nano), and then the pick is made from the best 20.
+revo keeps a second, tiny copy of that matrix: each row turned by a random
+rotation, and one bit kept per weight (`revo/native/core/head.h`). Scoring
+the bits says roughly where every word stands. Because the rotation is
+random, the error follows a bell curve of known width, so words more than
+5.5 widths short of the 20th best are skipped and the rest are scored by the
+real matrix. The idea of random rotation plus one bit, with its error bound,
+comes from vector search (RaBitQ); here it is applied to a language model's
+head, with the penalised tokens handled apart so that the pick is unchanged.
+
+Measured on the i5-12450H, held at about 79% of its clock at the time:
+
+| head | all of it | by sketch | rows really computed |
+|---|---|---|---|
+| Qwen3.5 35B, real weights and real states | 26 ms | 9.5 ms | 3.5% |
+| Mistral 5 Nano's size and format, random weights | 46 ms | 12 ms | 0.4% (real text: not measured) |
+
+- **The same words come out.** 440 passes on real states gave the same best
+  20 with the same scores to the bit, and four pairs of 50-token replies,
+  greedy and sampled, were the same tokens. It is odds, not a proof: a word
+  among the best is missed about 2 times in 100 million.
+- **A whole token gains less**, as the head is one part of it: 2.44 to 2.64
+  tok/s greedy and 2.50 to 2.57 sampled, with the 35B held to 6 GB.
+- It costs 61 MB of memory (96 for Nano), on top of the RAM limit, and 3 to 5
+  seconds when the model is loaded.
+- The first passes time both ways and the slower is dropped. Settings that
+  need every score (no top-k, a top-k over 64, a penalty that raises tokens)
+  compute every score. `REVO_HEAD=0` turns it off.
+- The ARM version of the scan has not been run on a real Mac; like the other
+  kernels it is checked against plain C when it loads.
+
 ### Running on a GPU
 
 `revo/native/gpu.py` computes a token on the graphics processor instead of

@@ -28,6 +28,21 @@ int main(int argc, char **argv) {
         printf("break %s failed=%d marked=%d restored=%d\n", argv[i], b,
                strstr(buf, want) != NULL, rc_simd_break(argv[i], 0));
     }
+    {   /* the vocabulary sketch's scan: whole numbers, so exactly the plain one's */
+        enum { G = 768 };
+        static uint8_t o[G * 16], lut[G * 16];
+        uint32_t u[32], v[32];
+        int same = 1;
+        for (int rep = 0; rep < 4; rep++) {
+            for (int i = 0; i < G * 16; i++) {
+                o[i] = (uint8_t)mr();
+                lut[i] = rep == 0 ? 255 : (uint8_t)mr();       /* 255: the largest sums */
+            }
+            hs_scan(o, lut, G, u); hs_scan_plain(o, lut, G, v);
+            if (memcmp(u, v, sizeof u)) same = 0;
+        }
+        printf("head_scan same=%d largest=%d\n", same, (int)(255 * G));
+    }
 #ifdef RC_SIMD
     /* every format, kernels on against kernels off, through rc_gemv_any */
     static const int TY[] = { T_Q2_K, T_Q3_K, T_Q4_K, T_Q5_K, T_Q6_K, T_IQ1_S, T_IQ1_M, T_IQ2_XXS,

@@ -1048,6 +1048,7 @@ class FastModel:
         self._alt: list[tuple] = []       # spare copies of the running state
         self._multi_ok = None             # can the core take several tokens in a pass
         self._hout = None
+        self._head, self._head_k, self._head_recent = None, 0, []
 
     def _load_nemo_layer(self, L: int, p: str, moe: bool) -> None:
         """One NemoChonk layer's matrices and vectors (the norms before
@@ -1997,6 +1998,7 @@ class FastModel:
 
     def _decode_one(self, token: int, want_logits: bool = True):
         h = self._embed_one(token)
+        self._head_tokens([token])
         logits = (np.empty((1, self.out.rows), dtype=np.float32)
                   if want_logits else None)
         used = ctypes.c_int32(0)
@@ -2306,6 +2308,7 @@ class FastModel:
             raise ValueError(f"cannot take {K} tokens in one pass")
         if self.pos + K > self.n_ctx:
             raise ValueError(f"the window of {self.n_ctx} tokens is full")
+        self._head_tokens(tokens)
         if self.rec:
             while len(self._alt) < K - 1:
                 self._alt.append((np.zeros_like(self.rconv), np.zeros_like(self.rS)))
@@ -2379,6 +2382,8 @@ class FastModel:
             self._point_state()
         if self._drafter is not None:
             self._drafter.advance(mp["tokens"][j], self.pos, mp["hout"][j])
+        if self._head_k:
+            self._head_recent.append(int(mp["tokens"][j]))
         self.pos += 1
         self.experts_run += mp["used"][j]
         self.tokens_run += 1
@@ -2428,6 +2433,57 @@ class FastModel:
         self.attach_drafter(d)
         return d
 
+    # -- the vocabulary head, only as much of it as the pick needs (head.h)
+    def head_for(self, sampler, recent=()) -> bool:
+        """The scores from now on are only for `sampler`, with `recent` the
+        tokens it may penalise: words that cannot be among its best are left
+        at a rough score. None: every score is wanted again. Used only where
+        the pick comes out the same: a top-k of up to 64 (or the single best)
+        and penalties that only ever push a token down. REVO_HEAD=0 turns it
+        off, 1 keeps it on even where it was timed slower."""
+        env = os.environ.get("REVO_HEAD", "")
+        k = 0
+        if sampler is not None and env != "0" and self._c is not None and self._gpu is None:
+            k = 1 if sampler.temperature <= 1e-6 else sampler.top_k
+            if not 1 <= k <= 64 or sampler.repeat_penalty < 1.0 or \
+                    sampler.presence_penalty < 0 or not 0 < sampler.repeat_last_n <= 200:
+                k = 0
+        self._head_k, self._head_mode = k, int(env == "1")
+        if not k:
+            if self._head:
+                self.lib.rc_head_want(self._head, 0, None, 0, 0)
+            return False
+        self.head_build()
+        self._head_last = sampler.repeat_last_n
+        self._head_recent = list(recent)[-self._head_last:]
+        return bool(self._head)
+
+    def head_build(self) -> None:
+        """Make the sketch (a second or a few; one bit for each of the head's
+        weights). Called when the model is loaded, so no reply waits for it."""
+        if self._head is None and self._c is not None and self._gpu is None \
+                and os.environ.get("REVO_HEAD", "") != "0":
+            self._head = self.lib.rc_head_new(self.out.ctype, self.out.cptr, self.out.rows,
+                                              self.out.cols) or 0
+            self._c.head = self._head or None
+
+    def _head_tokens(self, tokens) -> None:
+        """These go through the model now, so they may be penalised next."""
+        if not self._head or not self._head_k:
+            return
+        r = self._head_recent
+        seen = np.asarray((r + [int(t) for t in tokens])[-(self._head_last + 8):], np.int32)
+        self.lib.rc_head_want(self._head, self._head_k, seen.ctypes.data, seen.size,
+                              self._head_mode)
+        r.append(int(tokens[0]))          # the rest are guesses, added if they are taken
+        del r[:-self._head_last]
+
+    def head_stats(self) -> dict:
+        o = np.zeros(5)
+        self.lib.rc_head_stats(self._head or None, o.ctypes.data)
+        return {"passes": int(o[0]), "rows": o[1] / o[0] if o[0] else 0.0,
+                "slower": bool(o[2]), "full_ms": o[3], "sketch_ms": o[4]}
+
     def attach_drafter(self, d) -> None:
         """Tell `d` about every token from now on (None: stop)."""
         self._multi = None
@@ -2465,6 +2521,11 @@ class FastModel:
             for fid in getattr(self, "_xc_ids", {}).values():
                 self.lib.rc_xc_close(fid)
             self._xc_ids = {}
+        if getattr(self, "_head", None):
+            if self._c is not None:
+                self._c.head = None
+            self.lib.rc_head_free(self._head)
+        self._head, self._head_k = None, 0
         folder = getattr(self, "_cache_dir", None)
         if folder is not None:
             self.flush_cache()

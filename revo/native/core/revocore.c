@@ -3027,7 +3027,10 @@ typedef struct {
     const float *head_read;
     float *hout;                    /* NemoChonk: when set, what the vocabulary
                                        matrix is given [n_embd] is copied here */
+    void *head;                     /* a sketch of the vocabulary matrix (head.h), or NULL */
 } rc_model;
+static int head_mul(void *p, int type, const uint8_t *w, int64_t rows, int64_t cols,
+                    const float *x, float *y, qvec *qv);          /* head.h */
 
 #ifdef RC_AVX2
 static void v_rms_norm(const float *x, const float *w, int n, float eps, float *y) {
@@ -3860,8 +3863,15 @@ RC_API int rc_decode(const rc_model *m, float *h, int64_t pos, float *logits,
     if (rc == 0 && logits) {
         double t0_ = rc_now();
         rms_norm(h, m->out_norm, E, m->eps, x);
-        quantize_x(x, E, xq, xs, bs);
-        gemv_pre(m->t_out, m->out, m->n_vocab, nbE, xq, xs, bs, logits);
+        if (m->head) {
+            qvec hv;
+            rc = qvec_alloc(&hv, E)
+                ? head_mul(m->head, m->t_out, m->out, m->n_vocab, E, x, logits, &hv) : -1;
+            qvec_free(&hv);
+        } else {
+            quantize_x(x, E, xq, xs, bs);
+            gemv_pre(m->t_out, m->out, m->n_vocab, nbE, xq, xs, bs, logits);
+        }
         PROF(5);
     }
     if (used) *used = n_run;
@@ -4091,6 +4101,8 @@ static int mat_mul(int type, const uint8_t *w, int64_t rows, int64_t cols,
     rc_pfor(rows, rows * cols > 60000 ? pf_chunk(rows) : rows, mf_run, &c);
     return 0;
 }
+
+#include "head.h"
 
 /* One token through a latent-attention layer.
  *   qr = norm(Wqa x)                       the query, squeezed to q_rank
@@ -4851,7 +4863,7 @@ static int nemo_decode(const rc_model *m, const float *h0, int64_t pos, float *l
     if (rc == 0 && (logits || m->hout)) {
         nemo_read(m, R, m->head_read, m->out_norm, x);
         if (m->hout) memcpy(m->hout, x, sizeof(float) * (size_t)E);
-        if (logits) rc = mat_mul(m->t_out, m->out, m->n_vocab, E, x, logits, &qv);
+        if (logits) rc = head_mul(m->head, m->t_out, m->out, m->n_vocab, E, x, logits, &qv);
         NPROF(16, 5);
     }
     if (used) *used = n_run;
@@ -4956,6 +4968,17 @@ static int gemv_k1(int type, const uint8_t *w, int64_t rows, int K, float *const
 static int gemv_k1b(int type, const uint8_t *w, int64_t rows, const float *bias, int K,
                     float *const *y, int64_t cols, const float *const *x,
                     qvec *v256, qvec *v32);
+/* the vocabulary scores of K tokens: each by the sketch when there is one in use */
+static int head_mul_k(const rc_model *m, int K, float *const *y, const float *const *x,
+                      qvec *v256, qvec *v32) {
+    const hsk *s = (const hsk *)m->head;
+    if (!s || !s->k || s->off)
+        return gemv_k1(m->t_out, m->out, m->n_vocab, K, y, m->n_embd, x, v256, v32);
+    int rc = 0;
+    for (int j = 0; j < K && !rc; j++)
+        rc = head_mul(m->head, m->t_out, m->out, m->n_vocab, m->n_embd, x[j], y[j], &v256[j]);
+    return rc;
+}
 /* y[j] = W x[j] (+ bias) for K inputs, as a pass over several tokens does it.
  * x: [K][cols], y: [K][rows]. For the tests: each y[j] must be rc_gemv_any's. */
 RC_API int rc_gemv_k(int type, const uint8_t *w, int64_t rows, int64_t cols, int K,
@@ -5288,7 +5311,7 @@ RC_API int rc_nemo_decode_k(const rc_model *m, int K, const float *h0, int64_t p
             xin[j] = tk[j].x;
             if (logits) yv[j] = logits + (size_t)j * (size_t)m->n_vocab;
         }
-        if (logits) rc = gemv_k1(m->t_out, m->out, m->n_vocab, K, yv, E, xin, qv, qv2);
+        if (logits) rc = head_mul_k(m, K, yv, xin, qv, qv2);
         NPROF(16, 5);
     }
     if (used) *used = n_run;
@@ -5775,7 +5798,7 @@ shexp:
         if (HC) rc = hc_mix(m, h, m->ohn, m->t_ohd, m->ohd, m->hc_rank,
                             m->t_ohu, m->ohu, hcw, x, NULL, &qv);
         else rms_norm(h, m->out_norm, E, m->eps, x);
-        if (!rc) rc = mat_mul(m->t_out, m->out, m->n_vocab, E, x, logits, &qv);
+        if (!rc) rc = head_mul(m->head, m->t_out, m->out, m->n_vocab, E, x, logits, &qv);
         PROF(5);
     }
     if (used) *used = n_run;
@@ -5843,7 +5866,6 @@ RC_API int rc_decode_k(const rc_model *m, int K, const float *h0, int64_t pos, f
         ? (size_t)m->q_rank + (size_t)nh * m->hk_mla + mD + (size_t)nh * mD
           + (size_t)nh * m->kv_rank + (size_t)nh * m->hv_mla + 64 : 0;
     const int ne = m->n_expert > 0 ? m->n_expert : 1;
-    const int nrot = m->n_rot > 0 ? m->n_rot : hd;
     const int QW = m->q_gate ? 2 * A : A;
     const int val = m->nv * m->d_state, cd = 2 * m->nk * m->d_state + val;
     int big = E > A ? E : A;
@@ -6123,7 +6145,7 @@ RC_API int rc_decode_k(const rc_model *m, int K, const float *h0, int64_t pos, f
             xin[j] = tk[j].x;
             yv[j] = logits + (size_t)j * (size_t)m->n_vocab;
         }
-        rc = gemv_k1(m->t_out, m->out, m->n_vocab, K, yv, E, xin, qv, qv2);
+        rc = head_mul_k(m, K, yv, xin, qv, qv2);
     }
     _mm_free(buf); free(tk);
     for (int j = 0; j < K; j++) { qvec_free(&qv[j]); qvec_free(&qv2[j]); }

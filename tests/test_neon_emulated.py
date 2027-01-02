@@ -102,6 +102,7 @@ def test_every_neon_kernel_passes_its_check_and_wrong_ones_are_caught(run):
     assert [k for k in PLAIN if state[k] != "plain"] == []
     # the row kernels give their plain-C twins' answers to the bit
     assert state["rows_to_the_bit"] == "1"
+    assert "head_scan same=1 largest=195840" in lines
     assert "stress=0" in lines                                # other inputs, four times over
     for name in NEON:                                         # made wrong: caught, and only it
         assert f"break {name} failed=1 marked=1 restored=0" in lines
