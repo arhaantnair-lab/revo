@@ -56,6 +56,10 @@ def _module_exists(top: str, path: Path, root: Path) -> bool:
     for base in {path.parent, root, root / "src"}:
         if (base / f"{top}.py").is_file() or (base / top).is_dir():
             return True
+    for env in (root / ".venv", root / "venv", Path(os.environ.get("VIRTUAL_ENV") or root / ".venv")):
+        for site in (env / "Lib" / "site-packages", *env.glob("lib/python*/site-packages")):
+            if (site / top).is_dir() or any(site.glob(f"{top}.*")):
+                return True               # the project's own environment
     try:
         return importlib.util.find_spec(top) is not None
     except Exception:
@@ -112,6 +116,20 @@ def check_code(path, text: str, root=None) -> tuple[bool, list[str]]:
     return False, []
 
 
+def hook() -> None:
+    """Claude Code's PostToolUse: its JSON on stdin; an answer only if there is
+    something wrong with the file."""
+    try:
+        d = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        path = Path(d["cwd"]) / d["tool_input"]["file_path"]
+        root = os.environ.get("CLAUDE_PROJECT_DIR") or d["cwd"]
+        said, problems = note(path, path.read_text(encoding="utf-8-sig"), root)
+    except Exception:
+        return
+    if problems:
+        print(json.dumps({"decision": "block", "reason": f"{path.name}: {said.strip()}"}))
+
+
 def note(path, text: str, root=None) -> tuple[str, list[str]]:
     """The line to add to a write tool's answer, and the problems found."""
     checked, problems = check_code(path, text, root)
@@ -121,3 +139,7 @@ def note(path, text: str, root=None) -> tuple[str, list[str]]:
         return "\nchecked: no syntax errors, imports found", []
     return ("\nCHECK FAILED - fix this before going on, and do not report the file as done:\n"
             + "\n".join(f"  - {p}" for p in problems[:12])), problems
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--hook"]:
+    hook()

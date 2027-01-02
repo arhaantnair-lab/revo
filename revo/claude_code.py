@@ -71,7 +71,7 @@ def split_args(argv: list[str]) -> tuple[list[str], list[str]]:
         if a in takes_value and i + 1 < len(argv):
             own += [a, argv[i + 1]]
             i += 2
-        elif a == "--print-env" or a.split("=")[0] in takes_value and "=" in a:
+        elif a in ("--print-env", "--no-modulator", "--no-review") or a.split("=")[0] in takes_value and "=" in a:
             own.append(a)
             i += 1
         else:
@@ -196,6 +196,19 @@ def run(cfg: Config, args) -> int:
         return 0
     ui.info(f"Claude Code is using revo at {url}; the model is slower than "
             "the one it was written for, so give its first reply time")
+    from . import modulator
+    exe = modulator.real_claude(exe)
+    if getattr(args, "no_modulator", False) or not cfg.modulator:
+        pass
+    elif modulator.installed():
+        review = cfg.modulator_review and not getattr(args, "no_review", False)
+        extra = modulator.session(env, exe, env["ANTHROPIC_MODEL"], review, rest)
+        if extra:
+            rest = extra + rest
+            ui.info("Modulator is on: a finish waits for the project's checks"
+                    + (", then this model reviews its own change" if review else ""))
+    else:
+        ui.info("`revo modulator install` adds checks that catch a model's mistakes")
     try:
         code = subprocess.call([exe] + rest, env=env)
     except KeyboardInterrupt:

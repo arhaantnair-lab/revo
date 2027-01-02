@@ -1515,6 +1515,39 @@ the environment is not passed along.
 With a server already running (`revo serve`, on this machine or another),
 `revo claude --print-env` prints the settings to paste instead.
 
+### Modulator: a finish waits for the checks
+
+```bash
+revo modulator install      # once: fetches it, needs git and Node.js 22.19 or later
+revo claude                 # loads it from then on
+revo claude --no-review     # the checks without the self-review
+revo claude --no-modulator  # without it, this once; `revo modulator off` for good
+```
+
+[Modulator](https://github.com/PathGuided/modulator) (PathGuided, Apache-2.0)
+is a set of hooks for coding agents. In `revo claude` the model is told when
+it has skipped a check, cannot end its work while the project's tests or type
+checks have not passed since its last edit (up to three refusals in a row),
+and then has its change reviewed in a fresh session by the same model, so
+nothing is sent anywhere or billed. revo fetches one fixed commit, keeps it
+under `~/.revo/modulator` and loads it for that session only: your own Claude
+Code is not changed. What revo changes or adds:
+
+- **Time for a slow model.** A review may take 100 minutes, not 4.
+- **Reviews on Windows with Claude Code from npm**, where the published
+  version cannot start one.
+- **Invented packages.** Each written file goes through revo's own check, and
+  an import that is neither installed nor in the project is named at once.
+
+`tests/test_modulator.py` runs the real Claude Code with a scripted model
+that imports a package that does not exist, breaks a function and says it is
+done: it is told of the import, held until the tests pass, and reviewed. How
+much better a real local model's code gets has **not been measured here**.
+The authors report 18.5 points more tasks passed on average over seven hosted
+models, in a study that is not peer reviewed. The checks take 1 to 4 seconds
+a step on the throttled laptop; the review takes as long as the model needs.
+Reviews need a git repository with at least one commit.
+
 What the server does for this client:
 
 - **The system prompt is read once.** Claude Code opens every request with

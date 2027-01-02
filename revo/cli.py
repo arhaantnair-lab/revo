@@ -1768,6 +1768,24 @@ def cmd_app(cfg: Config, args) -> int:
     return app_mod.serve(cfg, args)
 
 
+def cmd_modulator(cfg: Config, args) -> int:
+    from . import modulator
+    if args.action in ("on", "off"):
+        cfg.modulator = args.action == "on"
+        cfg.save()
+    if args.action in ("install", "on") and not modulator.installed():
+        try:
+            with ui.console.status("fetching and building Modulator"):
+                modulator.install()
+        except (modulator.Problem, OSError) as e:
+            ui.error(f"Modulator was not installed: {e}")
+            return 1
+    state = ("not installed (`revo modulator install`)" if not modulator.installed()
+             else "on" if cfg.modulator else "installed, switched off")
+    ui.info(f"Modulator: {state}; self-review {'on' if cfg.modulator_review else 'off'}")
+    return 0
+
+
 def cmd_claude(cfg: Config, args) -> int:
     from . import claude_code
     return claude_code.run(cfg, args)
@@ -2417,8 +2435,17 @@ def build_parser() -> argparse.ArgumentParser:
     cc.add_argument("--print-env", action="store_true",
                     help="print the settings for use with `revo serve` "
                          "and stop")
+    cc.add_argument("--no-modulator", action="store_true",
+                    help="without Modulator's checks")
+    cc.add_argument("--no-review", action="store_true",
+                    help="with the checks, without the self-review")
     cc.add_argument("claude_args", nargs=argparse.REMAINDER,
                     help="everything else is passed to claude")
+
+    mo = sub.add_parser("modulator", help="checks for `revo claude` that catch "
+                                          "a model's mistakes")
+    mo.add_argument("action", nargs="?", default="status",
+                    choices=["status", "install", "on", "off"])
 
     cn = sub.add_parser("connect", help="test and save a remote host")
     cn.add_argument("url")
@@ -2470,7 +2497,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-KNOWN = {"claude", "app", "rm", "chat", "run", "setup", "pull", "models", "plan", "hw", "bench", "hub",
+KNOWN = {"claude", "modulator", "app", "rm", "chat", "run", "setup", "pull", "models", "plan", "hw", "bench", "hub",
          "serve", "connect", "config", "doctor", "sessions"}
 
 
@@ -2512,7 +2539,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "setup": cmd_setup, "pull": cmd_pull, "serve": cmd_serve,
             "config": cmd_config, "doctor": cmd_doctor, "hub": cmd_hub,
             "rm": cmd_hub, "sessions": cmd_sessions, "app": cmd_app,
-            "claude": cmd_claude}
+            "claude": cmd_claude, "modulator": cmd_modulator}
     acmd = {"chat": cmd_chat, "run": cmd_run, "bench": cmd_bench,
             "connect": cmd_connect}
 

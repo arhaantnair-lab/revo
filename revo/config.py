@@ -57,6 +57,8 @@ class Config:
     temp_pause_c: float = 95.0       # rest only when it is this hot; 0 = never
     temp_resume_c: float = 85.0      # ... and carry on once back down to this
     rest_when_slow: bool = False     # also rest when the processor clock collapses (no thermometer needed)
+    modulator: bool = True           # `revo claude` loads Modulator when it is installed
+    modulator_review: bool = True    # ... and the model reviews its own change
     device: str = "auto"             # auto, cpu or gpu: where the model is computed
     battery_full_speed: bool = True  # on battery, run the processor as on mains
     hold_back_pct: int = 100         # after a pause for heat, limit the processor to this; 100 = no limit
