@@ -21,6 +21,7 @@ import math
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -46,6 +47,8 @@ HALF_TYPES = {30: -2, 1: -3}         # BF16, F16: what the core is told
 _POST_NORM = ("gemma3", "muse-glimmer")
 CHUNK = 64            # tokens per forward step when reading a prompt
 BATCH = 512           # the same, for models read a layer at a time (_prompt_batch)
+BATCH_NEMO = 1024     # NemoChonk: more, as an expert is read from the drive once a batch
+NEMO_FIRST = 96       # its first and smallest batch, which tells how fast this machine is
 BATCH_MIN = 16        # shorter prompts go token by token
 BATCH_TAIL = 4        # the last tokens always do: they warm the expert cache
 SNAPS_KEPT = 8        # copies of a running state kept to go back to
@@ -1941,14 +1944,16 @@ class FastModel:
         if self._batch_ok is None:
             self._batch_ok = bool(
                 os.environ.get("REVO_PROMPT_BATCH", "1") != "0" and self._c is not None
-                and not self.hc and not self.nemo and not self.llama4
+                and not self.hc and not self.llama4
                 and not (self.temp_beta and self.temp_floor)
                 and self.lib.rc_prompt_any_ok(ctypes.byref(self._c)))
         if not self._batch_ok:
             return 0
         done = 0
+        size = min(NEMO_FIRST, BATCH_NEMO) if self.nemo else BATCH
         while done < len(ids):
-            part = np.asarray(ids[done:done + BATCH], dtype=np.int64)
+            t0 = time.perf_counter()
+            part = np.asarray(ids[done:done + size], dtype=np.int64)
             h = np.ascontiguousarray(self.embd.rows_as_float(part), dtype=np.float32)
             if self.embd_scale:
                 h = h * np.float32(self.embd_scale)
@@ -1962,11 +1967,17 @@ class FastModel:
                 raise RuntimeError(f"rc_prompt_any failed: {rc}")
             if self._drafter is not None:
                 for i, t in enumerate(part):
-                    self._drafter.advance(int(t), self.pos + i, None)
+                    self._drafter.advance(int(t), self.pos + i, h[i] if self.nemo else None)
             self.pos += len(part)
             self.experts_run += used.value
             self.tokens_run += len(part)
             done += len(part)
+            if self.nemo:
+                # Larger batches are faster (an expert is read and unpacked
+                # once for all of it), but between two of them nothing is
+                # shown and nothing can be stopped: about fifteen seconds' worth.
+                rate = len(part) / max(time.perf_counter() - t0, 1e-6)
+                size = int(min(BATCH_NEMO, max(NEMO_FIRST, rate * 15)))
             if on_progress:
                 on_progress(done, total)
         return done

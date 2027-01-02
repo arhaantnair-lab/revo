@@ -1040,6 +1040,33 @@ and fixes it, instead of reporting the file as done. It checks that code is
 well-formed and its imports exist, not that it does what was asked.
 `REVO_CHECK=0` turns it off.
 
+### Reading the prompt, a layer at a time
+
+Mistral 5 Nano used to read a prompt the way it writes an answer, one token
+after another, each dragging every matrix through memory and waiting for its
+own experts. Now up to 1,024 tokens go through a layer together
+(`revo/native/core/nprompt.h`): a matrix comes through memory once per 48
+tokens, and an expert is read from the drive once for every token that chose
+it, by the same thread that then uses it. Qwen3.5 and the other families that
+already read in batches got the same expert stage, and all of them a leaner
+multiply: weights are made positive instead of moving their signs around,
+and AVX-VNNI is used where the processor has it, which takes the inner loop
+from five instructions per 32 weights to two.
+
+Measured on the i5-12450H while it was held to 61-83% of its base clock (it
+reaches about 195% when cool on a good charger), so these are low numbers; a
+cool machine has not been timed:
+
+| | one by one | before | now |
+|---|---|---|---|
+| Mistral 5 Nano 27 GB, stand-in with random weights, 7 GB limit | 1.3-1.5 tok/s | the same | 5.7-7.0 tok/s |
+| Qwen3.5 35B, real weights, 6 GB limit | 2.6 tok/s | 9.0 tok/s | 10.3 tok/s |
+
+The result is the same model state up to rounding: on the real 35B, reading
+in batches moved the next word's probabilities by 3.5% against one by one
+(4.8% before this change), with the same word first. Batches are sized to
+take about fifteen seconds, so the count keeps moving and can be stopped.
+
 ### The vocabulary head, without computing all of it
 
 The last matrix of a model scores every word it knows (248,320 for Qwen3.5,

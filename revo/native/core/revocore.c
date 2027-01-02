@@ -2257,7 +2257,180 @@ static void gp_run(void *p, int64_t lo, int64_t hi) {
 #define GB_RC 8
 typedef struct { int type; const uint8_t *w; int64_t nb, row_bytes; int bsz; int64_t rows;
                  int B; const int8_t *xq; const float *xs; const int16_t *bs; float *y; } gb_ctx;
+/* The same with fewer instructions to a weight. Moving a weight's sign onto
+ * the input (upre_acc) costs a load and a shuffle for every 32 products. Here
+ * the weights are made positive instead, by adding 64 to those of formats
+ * that have negative ones; what that adds to the product is 64 x scale x the
+ * input's sum, and those sums are at hand, so it is taken off again in whole
+ * numbers, once per block. Processors with AVX-VNNI also multiply by the
+ * scale and add in one instruction: two per 32 weights in all, from five. */
+typedef struct { __m256i a[8], s[8], mn; float mult, mmult; int has_min; } upos;
+static inline int upos_make(const ublock *u, int has_min, upos *p) {
+    __m256i low = _mm256_setzero_si256(), high = low;
+    for (int k = 0; k < 8; k++) {
+        p->a[k] = _mm256_load_si256((const __m256i *)(u->q + 32 * k));
+        low = _mm256_min_epi8(low, p->a[k]); high = _mm256_max_epi8(high, p->a[k]);
+        p->s[k] = _mm256_set_m128i(_mm_set1_epi16(u->sc[2 * k + 1]), _mm_set1_epi16(u->sc[2 * k]));
+    }
+    p->mult = u->mult; p->mmult = u->mmult; p->has_min = has_min;
+    if (has_min) p->mn = _mm256_loadu_si256((const __m256i *)u->mn);
+    if (_mm256_testz_si256(low, low)) return 1;               /* none below zero */
+    if (has_min) return 0;                                    /* no format has both */
+    /* beyond 64 either way (IQ4_XS: -127 to 113) the offset does not help, or
+     * a sum of two products would not fit in 16 bits */
+    if (_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpgt_epi8(_mm256_set1_epi8(-64), low),
+                                             _mm256_cmpgt_epi8(high, _mm256_set1_epi8(64))))) return 0;
+    int16_t mn[16];
+    for (int k = 0; k < 8; k++) p->a[k] = _mm256_add_epi8(p->a[k], _mm256_set1_epi8(64));
+    for (int j = 0; j < 16; j++) mn[j] = (int16_t)(-64 * u->sc[j]);
+    p->mn = _mm256_loadu_si256((const __m256i *)mn);
+    p->mmult = u->mult; p->has_min = 1;
+    return 1;
+}
+#define GB_POS(NAME, ATTR, MADD) \
+ATTR static void NAME(void *p, int64_t lo, int64_t hi) { \
+    const gb_ctx *c = (const gb_ctx *)p; \
+    const int B = c->B; \
+    const int64_t nb = c->nb; \
+    __m256 acc[GB_RC][GB_SB]; \
+    ublock u; \
+    upos pu; \
+    upre ps; \
+    for (int64_t r0 = lo; r0 < hi; r0 += GB_RC) { \
+        const int nr = (int)(hi - r0 < GB_RC ? hi - r0 : GB_RC); \
+        for (int b0 = 0, sb = 0; b0 < B; b0 += GB_SB, sb++) { \
+            const int cnt = B - b0 < GB_SB ? B - b0 : GB_SB; \
+            for (int rr = 0; rr < nr; rr++) \
+                for (int b = 0; b < cnt; b++) acc[rr][b] = _mm256_setzero_ps(); \
+            for (int64_t k = 0; k < nb; k++) { \
+                const size_t at = ((size_t)sb * nb + k) * GB_SB; \
+                const int8_t *xk = c->xq + at * 256; \
+                const int16_t *bk = c->bs + at * 16; \
+                const float *sk = c->xs + at; \
+                for (int rr = 0; rr < nr; rr++) { \
+                    const uint8_t *blk = c->w + (r0 + rr) * c->row_bytes + k * c->bsz; \
+                    const int hm = unpack(c->type, blk, &u); \
+                    if (!upos_make(&u, hm, &pu)) { \
+                        upre_make(&u, hm, &ps); \
+                        for (int b = 0; b < cnt; b++) \
+                            acc[rr][b] = upre_acc(&ps, xk + (size_t)b * 256, bk + (size_t)b * 16, \
+                                                  sk[b], acc[rr][b]); \
+                        continue; \
+                    } \
+                    const __m256i a0 = pu.a[0], a1 = pu.a[1], a2 = pu.a[2], a3 = pu.a[3], \
+                                  a4 = pu.a[4], a5 = pu.a[5], a6 = pu.a[6], a7 = pu.a[7]; \
+                    for (int b = 0; b < cnt; b++) { \
+                        const __m256i *x = (const __m256i *)(xk + (size_t)b * 256); \
+                        __m256i ia = _mm256_madd_epi16(_mm256_maddubs_epi16(a0, _mm256_load_si256(x)), pu.s[0]); \
+                        ia = MADD(ia, _mm256_maddubs_epi16(a1, _mm256_load_si256(x + 1)), pu.s[1]); \
+                        ia = MADD(ia, _mm256_maddubs_epi16(a2, _mm256_load_si256(x + 2)), pu.s[2]); \
+                        ia = MADD(ia, _mm256_maddubs_epi16(a3, _mm256_load_si256(x + 3)), pu.s[3]); \
+                        ia = MADD(ia, _mm256_maddubs_epi16(a4, _mm256_load_si256(x + 4)), pu.s[4]); \
+                        ia = MADD(ia, _mm256_maddubs_epi16(a5, _mm256_load_si256(x + 5)), pu.s[5]); \
+                        ia = MADD(ia, _mm256_maddubs_epi16(a6, _mm256_load_si256(x + 6)), pu.s[6]); \
+                        ia = MADD(ia, _mm256_maddubs_epi16(a7, _mm256_load_si256(x + 7)), pu.s[7]); \
+                        __m256 r = acc[rr][b]; \
+                        r = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ia), _mm256_set1_ps(pu.mult * sk[b]), r); \
+                        if (pu.has_min) \
+                            r = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(pu.mn, \
+                                    _mm256_loadu_si256((const __m256i *)(bk + (size_t)b * 16)))), \
+                                    _mm256_set1_ps(pu.mmult * sk[b]), r); \
+                        acc[rr][b] = r; \
+                    } \
+                } \
+            } \
+            for (int rr = 0; rr < nr; rr++) \
+                for (int b = 0; b < cnt; b++) \
+                    c->y[(size_t)(b0 + b) * c->rows + r0 + rr] = hsum_ps8(acc[rr][b]); \
+        } \
+    } \
+}
+#define GB_ADD2(ia, p, s) _mm256_add_epi32(ia, _mm256_madd_epi16(p, s))
+GB_POS(gb_run_pos, , GB_ADD2)
+#if (defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11) || (defined(__clang__) && __clang_major__ >= 12)
+#define RC_VNNI 1
+GB_POS(gb_run_vnni, __attribute__((target("avx2,fma,f16c,avxvnni"))), _mm256_dpwssd_avx_epi32)
+#include <cpuid.h>
+static int has_vnni(void) {
+    static int has = -1;
+    if (has < 0) {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        has = __get_cpuid_count(7, 0, &a, &b, &c, &d) && a >= 1 &&
+              __get_cpuid_count(7, 1, &a, &b, &c, &d) && ((a >> 4) & 1);
+    }
+    return has;
+}
+#else
+#define gb_run_vnni gb_run_pos
+static int has_vnni(void) { return 0; }
+#endif
+/* which of them rc_gemm uses: 0 signs moved (the oldest), 1 positive weights,
+ * 2 with AVX-VNNI; -1: the best there is, once it has been seen to agree */
+static int g_gb_kind = -1;
+RC_API int rc_gemm_kind(int kind) {
+    if (kind == 2 && !has_vnni()) return -1;
+    if (kind >= -1 && kind <= 2) g_gb_kind = kind;
+    return g_gb_kind;
+}
+static void gb_run_signs(void *p, int64_t lo, int64_t hi);
 static void gb_run(void *p, int64_t lo, int64_t hi) {
+    if (g_gb_kind == 2) gb_run_vnni(p, lo, hi);
+    else if (g_gb_kind == 1) gb_run_pos(p, lo, hi);
+    else gb_run_signs(p, lo, hi);
+}
+/* Like every vector kernel here these are not used on trust: made-up blocks of
+ * the format at hand go through the old way and the new, and the new one is
+ * used only if they agree. */
+static void gb_choose(int type) {
+    static int seen[64];
+    if (g_gb_kind >= 0 && (type < 0 || type > 63 || seen[type])) return;
+    enum { NB = 2, R = 4, V = 3 };
+    const int bsz = rc_block_bytes(type);
+    uint8_t *w = (uint8_t *)malloc((size_t)R * NB * bsz);
+    int8_t *q = (int8_t *)_mm_malloc(NB * GB_SB * 256, 32);
+    int16_t *bs = (int16_t *)_mm_malloc(NB * GB_SB * 32, 32);
+    float s[NB * GB_SB], y[3][R * V];
+    int best = g_gb_kind >= 0 ? g_gb_kind : has_vnni() ? 2 : 1;
+    if (!w || !q || !bs) best = 0;
+    if (best > 0) {
+        uint32_t z = 2463534242u + (uint32_t)type;
+#define RND (z ^= z << 13, z ^= z >> 17, z ^= z << 5, z)
+        for (int i = 0; i < R * NB * bsz; i++) w[i] = (uint8_t)(RND >> 11);
+        for (int i = 0; i < R * NB; i++) {              /* scales that are ordinary numbers */
+            uint8_t *b = w + i * bsz;
+            const int at[4] = { 0, 2, bsz - 2, bsz - 4 };
+            for (int k = 0; k < 4; k++) { b[at[k]] = 0x66; b[at[k] + 1] = 0x1c; }
+        }
+        for (int i = 0; i < NB * GB_SB; i++) {
+            s[i] = 0.01f * (float)(1 + i % 7);
+            for (int j = 0; j < 256; j++)               /* the largest inputs among them */
+                q[i * 256 + j] = (int8_t)(i % GB_SB == 0 ? 127 : i % GB_SB == 1 ? -127 : (int)(RND % 255) - 127);
+            for (int g = 0; g < 16; g++) {
+                int t = 0;
+                for (int j = 0; j < 16; j++) t += q[i * 256 + g * 16 + j];
+                bs[i * 16 + g] = (int16_t)t;
+            }
+        }
+#undef RND
+        gb_ctx c = { type, w, NB, NB * bsz, bsz, R, V, q, s, bs, y[0] };
+        gb_run_signs(&c, 0, R);
+        for (; best > 0; best--) {
+            c.y = y[best];
+            if (best == 2) gb_run_vnni(&c, 0, R); else gb_run_pos(&c, 0, R);
+            float mx = 0, err = 0;
+            for (int i = 0; i < R * V; i++) {
+                const float a = fabsf(y[0][i]), d = fabsf(y[best][i] - y[0][i]);
+                if (a > mx) mx = a;
+                if (!(d <= err)) err = d;
+            }
+            if (mx > 0 && err <= 1e-4f * mx) break;
+        }
+    }
+    free(w); _mm_free(q); _mm_free(bs);
+    g_gb_kind = best;
+    if (type >= 0 && type < 64) seen[type] = 1;
+}
+static void gb_run_signs(void *p, int64_t lo, int64_t hi) {
     const gb_ctx *c = (const gb_ctx *)p;
     const int B = c->B;
     const int64_t nb = c->nb;
@@ -2337,6 +2510,7 @@ RC_API int rc_gemm(int type, const uint8_t *w, int64_t rows, int64_t cols,
                 ts[at] = xs[(size_t)b * nb + k];
             }
         }
+        gb_choose(type);
         gb_ctx c = { type, w, nb, row_bytes, bsz, rows, B, tq, ts, tb, y };
         rc_pfor(rows, 2 * GB_RC, gb_run, &c);
         _mm_free(tq); _mm_free(tb); _mm_free(ts);
@@ -4024,37 +4198,44 @@ static int delta_layer(const rc_model *m, const rc_layer *ly, const float *x,
  * all the tokens on one thread instead of the threads meeting at every token.
  *   QKV [T, cd] (overwritten)  Z [T, val]  BA [T, nv or 2nv]  AL [T, nv] or NULL
  *   O [T, val]: what goes into the output matrix */
-static int delta_batch(const rc_model *m, const rc_layer *ly, float *QKV, const float *Z,
-                       const float *BA, const float *AL, int T, float *O) {
-    const int nk = m->nk, nv = m->nv, ds = m->d_state, kc = m->d_conv;
-    const int key = nk * ds, val = nv * ds, cd = 2 * key + val, rf = nv / nk;
-    if (nk < 1 || nv < nk || nv % nk || nv > 256 || ds < 1 || ds > 512 || kc < 2) return -1;
-    #pragma omp parallel for schedule(static)
-    for (int c = 0; c < cd; c++) {
-        float *st = ly->conv_state + (size_t)c * (kc - 1);
-        const float *w = ly->conv + (size_t)c * kc;
-        for (int t = 0; t < T; t++) {
-            float *qc = QKV + (size_t)t * cd + c;
-            float sum = *qc * w[kc - 1];
-            for (int i = 0; i < kc - 1; i++) sum += st[i] * w[i];
-            for (int i = 0; i < kc - 2; i++) st[i] = st[i + 1];
-            st[kc - 2] = *qc;
-            *qc = siluf(sum);
-        }
+/* The three parts of delta_batch, each handed out over what is independent:
+ * channels, tokens, heads. A range of channels is taken through all the
+ * tokens, so its history stays in the near cache and the sums go side by side. */
+typedef struct { const rc_model *m; const rc_layer *ly; float *QKV; const float *Z, *BA, *AL;
+                 int T; float *O; } db_ctx;
+static void nd_conv(void *p, int64_t lo, int64_t hi);
+static void db_conv(void *p, int64_t lo, int64_t hi) {
+    const db_ctx *c = (const db_ctx *)p;
+    const int cd = 2 * c->m->nk * c->m->d_state + c->m->nv * c->m->d_state;
+    for (int t = 0; t < c->T; t++) {
+        float *q = c->QKV + (size_t)t * cd;
+        dl_ctx d = { c->m, c->ly, q, NULL, NULL, q, NULL, NULL, NULL, NULL, NULL };
+        nd_conv(&d, lo, hi);
     }
-    #pragma omp parallel for schedule(static)
-    for (int t = 0; t < T; t++) {
-        float *cv = QKV + (size_t)t * cd;
+}
+static void db_unit(void *p, int64_t lo, int64_t hi) {
+    const db_ctx *c = (const db_ctx *)p;
+    const int nk = c->m->nk, ds = c->m->d_state, cd = 2 * nk * ds + c->m->nv * ds;
+    for (int64_t t = lo; t < hi; t++) {
+        float *cv = c->QKV + (size_t)t * cd;
         for (int g = 0; g < 2 * nk; g++) {
-            float *p = cv + g * ds, ss = 0.0f;
-            for (int j = 0; j < ds; j++) ss += p[j] * p[j];
-            const float sc = 1.0f / sqrtf(ss + m->eps);
-            for (int j = 0; j < ds; j++) p[j] *= sc;
+            float *q = cv + g * ds, ss = 0.0f;
+            for (int j = 0; j < ds; j++) ss += q[j] * q[j];
+            const float sc = 1.0f / sqrtf(ss + c->m->eps);
+            for (int j = 0; j < ds; j++) q[j] *= sc;
         }
     }
+}
+static void db_heads(void *p, int64_t lo, int64_t hi) {
+    const db_ctx *c = (const db_ctx *)p;
+    const rc_model *m = c->m;
+    const rc_layer *ly = c->ly;
+    const float *QKV = c->QKV, *Z = c->Z, *BA = c->BA, *AL = c->AL;
+    float *O = c->O;
+    const int T = c->T, nk = m->nk, nv = m->nv, ds = m->d_state;
+    const int key = nk * ds, val = nv * ds, cd = 2 * key + val, rf = nv / nk;
     const float oscale = 1.0f / sqrtf((float)ds);
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int hh = 0; hh < nv; hh++) {
+    for (int hh = (int)lo; hh < (int)hi; hh++) {
         const int g = ly->ktile ? hh % nk : hh / rf, r = hh % rf;
         float *M = ly->S + (size_t)hh * ds * ds;
         for (int t = 0; t < T; t++) {
@@ -4084,6 +4265,15 @@ static int delta_batch(const rc_model *m, const rc_layer *ly, float *QKV, const 
                     oh[j] = oh[j] * sc * ly->ssm_norm[j] * siluf(z[hh * ds + j]);
         }
     }
+}
+static int delta_batch(const rc_model *m, const rc_layer *ly, float *QKV, const float *Z,
+                       const float *BA, const float *AL, int T, float *O) {
+    const int nk = m->nk, nv = m->nv, ds = m->d_state, kc = m->d_conv;
+    if (nk < 1 || nv < nk || nv % nk || nv > 256 || ds < 1 || ds > 512 || kc < 2) return -1;
+    db_ctx c = { m, ly, QKV, Z, BA, AL, T, O };
+    rc_pfor(2 * nk * ds + nv * ds, 256, db_conv, &c);
+    rc_pfor(T, 4, db_unit, &c);
+    rc_pfor(nv, 1, db_heads, &c);
     return 0;
 }
 
@@ -6202,103 +6392,13 @@ static void bh_clear(void) {
     g_bh_n = 0;
 }
 
-/* The chosen experts for T tokens. Held in memory: straight from there.
- * Read from the drive: every expert the batch needs is brought in once, into
- * a buffer of its own (from the cache if it is there, else from the file),
- * so a long prompt does not push the cache around. */
-static double g_bfetch = 0.0;
-static int bx_run_(const rc_model *m, const rc_layer *ly, const float *X, int T, int K,
-                  const int32_t *ex, const float *wt, float *Yo, uint8_t **ar, int64_t *ar_cap) {
-    const int E = m->n_embd, ne = m->n_expert;
-    if (!ly->xc) {
-        g_pf_skip = 0;
-        return rc_moe(ly->tg, ly->g, ly->tu, ly->u, ly->td, ly->d, ne, m->n_ff, E,
-                      X, T, ex, wt, K, Yo);
-    }
-    rc_xc *xc = (rc_xc *)ly->xc;
-    const int64_t total = xc->sz[0] + xc->sz[1] + xc->sz[2];
-    int64_t cap = ((int64_t)384 << 20) / (total > 0 ? total : 1);
-    if (cap < K) cap = K;
-    if (cap > ne) cap = ne;
-    for (int j = 0; j < 3; j++) {
-        if (ar_cap[j] < cap * xc->sz[j]) {
-            _mm_free(ar[j]);
-            ar[j] = (uint8_t *)_mm_malloc((size_t)(cap * xc->sz[j]) + 4096, 4096);
-            ar_cap[j] = ar[j] ? cap * xc->sz[j] : 0;
-            if (!ar[j]) return -2;
-        }
-    }
-    int32_t *map = (int32_t *)malloc(sizeof(int32_t) * (size_t)ne);
-    int32_t *list = (int32_t *)malloc(sizeof(int32_t) * (size_t)ne);
-    int32_t *rex = (int32_t *)malloc(sizeof(int32_t) * (size_t)T * (size_t)K);
-    int rc = (map && list && rex) ? 0 : -2;
-    int t0 = 0;
-    while (!rc && t0 < T) {
-        int n_act = 0, t1 = t0;
-        for (int e = 0; e < ne; e++) map[e] = -1;
-        for (; t1 < T; t1++) {
-            const int32_t *row = ex + (size_t)t1 * K;
-            int fresh = 0;
-            for (int j = 0; j < K; j++) {
-                if (row[j] < 0 || row[j] >= ne) { rc = -3; break; }
-                if (map[row[j]] == -1) { map[row[j]] = -2; fresh++; }
-            }
-            if (rc) break;
-            if (n_act + fresh > cap) {              /* does not fit: undo and stop here */
-                for (int j = 0; j < K; j++) if (map[row[j]] == -2) map[row[j]] = -1;
-                break;
-            }
-            for (int j = 0; j < K; j++)
-                if (map[row[j]] == -2) { map[row[j]] = n_act; list[n_act++] = row[j]; }
-        }
-        if (rc) break;
-        const double tf_ = rc_now();
-        int bad = 0;
-        const int locked = xio_ready == 1;
-        #pragma omp parallel for collapse(2) schedule(dynamic, 1) reduction(|:bad)
-        for (int i = 0; i < n_act; i++)
-            for (int j = 0; j < 3; j++) {
-                uint8_t *dst = ar[j] + (size_t)i * (size_t)xc->sz[j];
-                if (locked) xio_lock(&xio_mx);
-                const int sl = xc->slot_of[list[i]];
-                const int ready = sl >= 0 && !xc->loading[sl] && !xc->failed[sl];
-                if (locked) xio_unlock(&xio_mx);
-                if (ready)
-                    memcpy(dst, xc->arena[j] + (size_t)sl * (size_t)xc->sz[j], (size_t)xc->sz[j]);
-                else {
-                    bad |= xc_read(xc->file[j], xc->off[j] + (int64_t)list[i] * xc->sz[j],
-                                   dst, xc->sz[j]) != 0;
-                    __atomic_fetch_add(&g_xc_bytes, xc->sz[j], __ATOMIC_RELAXED);
-                }
-            }
-        g_bfetch += rc_now() - tf_;
-        if (bad) { rc = -6; break; }
-        for (int t = t0; t < t1; t++)
-            for (int j = 0; j < K; j++)
-                rex[(size_t)(t - t0) * K + j] = map[ex[(size_t)t * K + j]];
-        g_pf_skip = 1;
-        rc = rc_moe(ly->tg, ar[0], ly->tu, ar[1], ly->td, ar[2], n_act, m->n_ff, E,
-                    X + (size_t)t0 * E, t1 - t0, rex, wt + (size_t)t0 * K, K,
-                    Yo + (size_t)t0 * E);
-        g_pf_skip = 0;
-        t0 = t1;
-    }
-    free(map); free(list); free(rex);
-    return rc;
-}
-
-static int bx_run(const rc_model *m, const rc_layer *ly, const float *X, int T, int K,
-                  const int32_t *ex, const float *wt, float *Yo, uint8_t **ar, int64_t *ar_cap) {
-    g_glu_lim = ly->lim_exp;
-    const int rc = bx_run_(m, ly, X, T, K, ex, wt, Yo, ar, ar_cap);
-    g_glu_lim = 0.0f;
-    return rc;
-}
+#include "nprompt.h"
 
 /* Can rc_prompt_any read prompts for this model? */
 RC_API int rc_prompt_any_ok(const rc_model *m) {
     const int E = m->n_embd;
-    if (m->hc || m->nemo || m->w_in || m->n_layer < 1) return 0;
+    if (m->nemo) return 1;
+    if (m->hc || m->w_in || m->n_layer < 1) return 0;
     for (int L = 0; L < m->n_layer; L++) {
         const rc_layer *ly = &m->layers[L];
         if ((ly->kind != 0 && ly->kind != 1) || ly->post_attn || ly->post_ffn) return 0;
@@ -6318,10 +6418,11 @@ RC_API int rc_prompt_any_ok(const rc_model *m) {
  * caller decodes the last token of a prompt the usual way.
  * Returns -9, having changed nothing, for a model this cannot read. */
 static double g_bprof[8];
-RC_API void rc_bprof(double *out) { g_bprof[4] = g_bfetch; g_bfetch = 0.0; memcpy(out, g_bprof, sizeof g_bprof); memset(g_bprof, 0, sizeof g_bprof); }
+RC_API void rc_bprof(double *out) { memcpy(out, g_bprof, sizeof g_bprof); memset(g_bprof, 0, sizeof g_bprof); }
 RC_API int rc_prompt_any(const rc_model *m, float *H, int64_t pos, int T, int32_t *used) {
     if (T < 1) return -1;
     if (!rc_prompt_any_ok(m) || g_bl_on) return -9;
+    if (m->nemo) return nemo_prompt(m, H, pos, T, used);
     const int E = m->n_embd, hd = m->hd, nkv = m->n_kv;
     const int A0 = m->n_head * hd, KV = nkv * hd;
     const int val = m->nv * m->d_state, cd = 2 * m->nk * m->d_state + val;
@@ -6343,8 +6444,6 @@ RC_API int rc_prompt_any(const rc_model *m, float *H, int64_t pos, int T, int32_
     float *O2 = (float *)_mm_malloc(sizeof(float) * (size_t)T * E + 64, 32);
     int32_t *bex = (int32_t *)malloc(sizeof(int32_t) * (size_t)T * K);
     float *bwt = (float *)malloc(sizeof(float) * (size_t)T * K);
-    uint8_t *ar[3] = { NULL, NULL, NULL };
-    int64_t ar_cap[3] = { 0, 0, 0 };
     int rc = (ok && X && O && O2 && bex && bwt) ? 0 : -2;
     int32_t n_run = 0;
     g_bh_n = 0;
@@ -6455,7 +6554,7 @@ RC_API int rc_prompt_any(const rc_model *m, float *H, int64_t pos, int T, int32_
             }
             bh_clear();
             BP(6);
-            if (!rc) rc = bx_run(m, ly, X, T, K, bex, bwt, O, ar, ar_cap);
+            if (!rc) rc = np_gated(m, ly, X, T, K, bex, bwt, O);
             BP(5);
             if (rc) break;
             if (ly->sg) {
@@ -6477,7 +6576,6 @@ RC_API int rc_prompt_any(const rc_model *m, float *H, int64_t pos, int T, int32_
     }
     g_bh_n = 0; g_bl_on = 0; g_bx_on = 0;
     if (used) *used = n_run;
-    for (int j = 0; j < 3; j++) _mm_free(ar[j]);
     _mm_free(X); _mm_free(O); _mm_free(O2); free(bex); free(bwt); qvec_free(&qv);
     return rc;
 }
